@@ -137,7 +137,7 @@ jobs:
           import os, zipfile
           tag = os.environ['TAG']
           src_root = os.path.abspath(r'build\release_stage')
-          out_zip = os.path.abspath(f'release/观赛百科助手_{tag}_绿色便携版.zip')
+          out_zip = os.path.abspath(f'release/StreamWiki-Helper-{tag}-Windows-Portable.zip')
           with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
               for root, dirs, files in os.walk(src_root):
                   dirs.sort(); files.sort()
@@ -161,7 +161,7 @@ jobs:
           }
           & $iscc "/DMyAppVersion=$env:VER" "/DOutputBaseName=StreamWiki-Helper-Setup" "packaging\setup_installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Move-Item -Force "release\StreamWiki-Helper-Setup.exe" "release\观赛百科助手_$($env:TAG)_安装版.exe"
+          Move-Item -Force "release\StreamWiki-Helper-Setup.exe" "release\StreamWiki-Helper-$($env:TAG)-Windows-Setup.exe"
           Get-ChildItem release | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,1)}}
 
       - name: Upload Windows Installer & Portable ZIP to GitHub Release
@@ -171,8 +171,8 @@ jobs:
           TAG: ${{ needs.sync-game-data.outputs.release_tag }}
         run: |
           gh release upload "$env:TAG" `
-            "release\观赛百科助手_$($env:TAG)_安装版.exe" `
-            "release\观赛百科助手_$($env:TAG)_绿色便携版.zip" `
+            "release\StreamWiki-Helper-$($env:TAG)-Windows-Setup.exe#观赛百科助手_$($env:TAG)_安装版.exe" `
+            "release\StreamWiki-Helper-$($env:TAG)-Windows-Portable.zip#观赛百科助手_$($env:TAG)_绿色便携版.zip" `
             --repo "${{ github.repository }}" --clobber
 
   build-android:
@@ -245,8 +245,8 @@ jobs:
           echo "Using CHAQUOPY_BUILD_PYTHON=$CHAQUOPY_BUILD_PYTHON"
           gradle assembleRelease --no-daemon
           mkdir -p ../release
-          cp app/build/outputs/apk/release/app-release.apk "../release/观赛百科助手_${{ needs.sync-game-data.outputs.release_tag }}_安卓版.apk"
-          ls -lh "../release/观赛百科助手_${{ needs.sync-game-data.outputs.release_tag }}_安卓版.apk"
+          cp app/build/outputs/apk/release/app-release.apk "../release/StreamWiki-Helper-${{ needs.sync-game-data.outputs.release_tag }}-Android.apk"
+          ls -lh "../release/StreamWiki-Helper-${{ needs.sync-game-data.outputs.release_tag }}-Android.apk"
 
       - name: Upload Android APK to GitHub Release
         env:
@@ -254,5 +254,5 @@ jobs:
           TAG: ${{ needs.sync-game-data.outputs.release_tag }}
         run: |
           gh release upload "$TAG" \
-            "release/观赛百科助手_${TAG}_安卓版.apk" \
+            "release/StreamWiki-Helper-${TAG}-Android.apk#观赛百科助手_${TAG}_安卓版.apk" \
             --repo "${{ github.repository }}" --clobber

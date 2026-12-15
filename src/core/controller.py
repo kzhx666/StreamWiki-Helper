@@ -1367,7 +1367,14 @@ class HybridController(QObject):
                             self._topbar_last_vp = snap.viewport
                         if snap.viewport is not None:
                             is_lol_mode = self.adapter.game_id == "lol"
-                            # Instant match-change / video-seek flush for Dota 2 (10 TopBar) & LoL (4 teammates):
+                            is_lol_pro = is_lol_mode and ("职业赛事" in (snap.source or ""))
+                            # Flush TopBar votes immediately if switching between Solo-Queue LoL (队友1..4) and Pro Broadcast (蓝1..红5)
+                            if is_lol_mode and self._topbar_votes and snap.topbar_slots:
+                                prev_has_pro = any(k.startswith(("蓝", "红")) for k in self._topbar_votes)
+                                if prev_has_pro != is_lol_pro:
+                                    self._topbar_votes.clear()
+                                    self._topbar_last_rects.clear()
+                            # Instant match-change / video-seek flush for Dota 2 (10 TopBar) & LoL (4 teammates / 10 Pro):
                             # if multiple high-confidence slots disagree with locked winners, clear stale votes immediately!
                             if self._topbar_votes and snap.topbar_slots:
                                 diff_cnt = 0
@@ -1379,7 +1386,7 @@ class HybridController(QObject):
                                         cur_top_hid = max(vm_chk.items(), key=lambda kv: kv[1])[0]
                                         if cur_top_hid != s_chk.hero.id:
                                             diff_cnt += 1
-                                if diff_cnt >= (2 if is_lol_mode else 4):
+                                if diff_cnt >= (3 if is_lol_pro else (2 if is_lol_mode else 4)):
                                     self._topbar_votes.clear()
                                     self._topbar_last_rects.clear()
 
@@ -1400,9 +1407,8 @@ class HybridController(QObject):
                                     if vmap[hid] < 0.08:
                                         del vmap[hid]
                             rect_by_lbl = {s.label: s.rect for s in snap.topbar_slots}
-                            # Anti-jump guard for LoL 4 teammate portraits: once locked on this viewport,
-                            # reject wild vertical/horizontal jumps (>24px) caused by map grass/abilities!
-                            if is_lol_mode and self._topbar_last_rects:
+                            # Anti-jump guard for solo-queue LoL 4 teammate portraits (skip in Pro Broadcast 10-slot scoreboard!)
+                            if is_lol_mode and (not is_lol_pro) and self._topbar_last_rects:
                                 filtered_rects: dict[str, Rect] = {}
                                 for k_r, v_r in rect_by_lbl.items():
                                     prev_r = self._topbar_last_rects.get(k_r)
@@ -1436,7 +1442,9 @@ class HybridController(QObject):
                                 used_hids: set[int] = set()
                                 used_ally_hids: set[int] = set()
                                 used_enemy_hids: set[int] = set()
-                                if is_lol_mode and snap.active_hero is not None:
+                                # Only exclude active_hero in solo-queue LoL (where topbar holds 4 teammates, not self).
+                                # In Pro Esports Mode, active_hero IS one of the 10 scoreboard champions!
+                                if is_lol_mode and (not is_lol_pro) and snap.active_hero is not None:
                                     used_hids.add(snap.active_hero.id)
                                 slot_best = []
                                 for lbl, vmap in self._topbar_votes.items():
@@ -1450,7 +1458,12 @@ class HybridController(QObject):
                                     r = rect_by_lbl.get(lbl) or full_tb_rects.get(lbl)
                                     if r is None:
                                         continue
-                                    team_used = (used_enemy_hids if lbl.startswith("敌方") else used_ally_hids) if is_val_mode else used_hids
+                                    if is_val_mode:
+                                        team_used = used_enemy_hids if lbl.startswith("敌方") else used_ally_hids
+                                    elif is_lol_pro:
+                                        team_used = used_enemy_hids if lbl.startswith("红") else used_ally_hids
+                                    else:
+                                        team_used = used_hids
                                     for hid, vscore in ranked:
                                         if hid in team_used or vscore < min_vscore:
                                             continue
@@ -1473,12 +1486,14 @@ class HybridController(QObject):
 
                     # 2. Hero switch anti-flicker debounce (instant 1-frame switch on high confidence!)
                     confirm_n = max(1, int(self.config.hero_switch_confirm_count))
+                    is_lol_pro_snap = self.adapter.game_id == "lol" and ("职业赛事" in (snap.source or ""))
                     if snap.active_hero is not None and snap.active_hero_confidence >= (
-                        0.72 if self.adapter.game_id == "valorant" else (0.78 if self.adapter.game_id == "lol" else 0.84)
+                        0.72 if self.adapter.game_id == "valorant" else (0.70 if is_lol_pro_snap else (0.78 if self.adapter.game_id == "lol" else 0.84))
                     ):
                         confirm_n = min(confirm_n, 2)
                         if (
-                            (self.adapter.game_id == "lol" and snap.active_hero_confidence >= 0.86)
+                            (is_lol_pro_snap and snap.active_hero_confidence >= 0.70)
+                            or (self.adapter.game_id == "lol" and snap.active_hero_confidence >= 0.86)
                             or (self.adapter.game_id == "valorant" and snap.active_hero_confidence >= 0.72)
                             or (
                                 self.adapter.game_id == "dota2"
@@ -1536,7 +1551,8 @@ class HybridController(QObject):
 
                     self._snapshot = snap
                     # Update per-hero item slot temporal memory from bright non-CD item scans
-                    if snap.active_hero is not None:
+                    # (skip in LoL Pro Esports Mode where item_slots hold all 10 players' scoreboard items!)
+                    if snap.active_hero is not None and ("职业赛事" not in (snap.source or "")):
                         hid_mem = snap.active_hero.id
                         now_m = time.monotonic()
                         for it_slot in snap.item_slots:

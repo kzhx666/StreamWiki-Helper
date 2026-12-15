@@ -34,15 +34,20 @@ from src.games.base import GameAdapter
 from src.games.lol.data_sync import LoLDataStore, compute_lol_augment_descriptor
 from src.games.lol.hud_layout import (
     LoLBottomHudAnchor,
+    LoLProSpectatorAnchor,
     _detect_lol_teammates_via_minimap_border,
     detect_lol_augment_panel_corner,
     detect_lol_bottom_hud_anchor,
+    detect_lol_pro_spectator_anchor,
     detect_lol_teammate_rects,
     get_lol_ability_slot_rects,
     get_lol_augment_slot_rects,
     get_lol_inventory_slot_rects,
     get_lol_passive_rect,
     get_lol_portrait_rect,
+    get_lol_pro_focused_rects,
+    get_lol_pro_scoreboard_champion_rects,
+    get_lol_pro_scoreboard_item_rects,
     get_lol_status_bar_rects,
     get_lol_summoner_slot_rects,
     is_lol_buff_slot_present,
@@ -167,6 +172,10 @@ class LoLAdapter(GameAdapter):
         self._last_status_slots: dict[str, tuple[AnchoredSlot, int]] = {}
         self._last_status_vp: Optional[Rect] = None
         self._last_status_hero_id: Optional[int] = None
+        # Pro Esports spectator mode (LPL / LCK / Worlds) locked 10-champion memory
+        self._last_pro_anchor: Optional[LoLProSpectatorAnchor] = None
+        self._last_pro_vp: Optional[Rect] = None
+        self._pro_locked_champs: dict[str, AnchoredSlot] = {}
 
     def _get_teammate_tensors(self) -> tuple[list[int], Optional[np.ndarray], Optional[np.ndarray]]:
         if self._tm_bgr is None and self.store.heroes:
@@ -1382,6 +1391,312 @@ class LoLAdapter(GameAdapter):
                 slots.append(picked)
         return slots
 
+    def _anchor_pro_spectator(
+        self,
+        frame_bgr: np.ndarray,
+        viewport: Rect,
+        pro_anc: LoLProSpectatorAnchor,
+        now: float,
+        fast_probe: bool = False,
+    ) -> AnchorSnapshot:
+        """Recognize LPL / LCK / MSI / Worlds Pro Broadcast HUD:
+        - Bottom-center 5v5 scoreboard: all 10 Champions (蓝1..蓝5, 红1..红5) + all 70 Item/Trinket slots
+        - Bottom-left focused player card: active Champion + [被动, Q, W, E, R] + 2 Summoner Spells
+        """
+        if self._last_pro_vp is not None and not self._same_viewport(self._last_pro_vp, viewport):
+            self._pro_locked_champs.clear()
+            self._slot_cache.clear()
+        self._last_pro_vp = viewport
+        self._last_pro_anchor = pro_anc
+
+        h_mat = self.store.hero_index.matrix
+        h_keys = self.store.hero_index.keys
+        topbar_slots: list[AnchoredSlot] = []
+        used_blue: set[int] = set()
+        used_red: set[int] = set()
+        step = max(1, int(round(pro_anc.game_w / 1024.0)))
+
+        # 1. Scan all 10 scoreboard Champions (Blue 1..5 & Red 1..5) with instant BO5 / video-switch detection!
+        if h_mat is not None:
+            raw_picks: list[tuple[str, Rect, Optional[np.ndarray], Optional[AnchoredSlot]]] = []
+            for lbl, rect in get_lol_pro_scoreboard_champion_rects(pro_anc):
+                p_c = self._crop_local(frame_bgr, viewport, rect)
+                if p_c is None:
+                    raw_picks.append((lbl, rect, None, None))
+                    continue
+                hit_c, cached_c = self._slot_cache.get(
+                    f"pro_c:{lbl}", p_c, rect, mad_thr=6.0, cos_thr=0.965, min_lock_conf=0.66, allow_none_lock=False
+                )
+                if hit_c and isinstance(cached_c, AnchoredSlot) and cached_c.hero is not None:
+                    raw_picks.append((lbl, rect, p_c, cached_c))
+                    continue
+                q_vecs: list[np.ndarray] = []
+                for dy, dx in ((0, 0), (-step, 0), (step, 0), (0, -step), (0, step)):
+                    p = self._crop_local(frame_bgr, viewport, Rect(rect.x + dx, rect.y + dy, rect.w, rect.h))
+                    if p is not None and float(p.std()) >= 12.0:
+                        q_vecs.append(compute_ability_zncc_descriptor(upscale_sharpen_icon(p, 52, 0.35)))
+                picked: Optional[AnchoredSlot] = None
+                if q_vecs:
+                    scs = (np.stack(q_vecs, axis=0) @ h_mat.T).max(axis=0)
+                    bi = int(np.argmax(scs))
+                    bsc = float(scs[bi])
+                    if bsc >= 0.56:
+                        hero = self.store.heroes.get(int(h_keys[bi]))
+                        if hero is not None:
+                            picked = AnchoredSlot(
+                                kind="hero",
+                                rect=rect,
+                                label=lbl,
+                                confidence=min(0.99, bsc),
+                                hero=hero,
+                            )
+                raw_picks.append((lbl, rect, p_c, picked))
+
+            # Instant BO5 / video-seek switch: if >=3 high-confidence slots disagree with locked champs, flush cache!
+            if self._pro_locked_champs:
+                disagree = 0
+                for lbl, _, _, picked in raw_picks:
+                    prev_lk = self._pro_locked_champs.get(lbl)
+                    if (
+                        prev_lk is not None
+                        and prev_lk.hero is not None
+                        and picked is not None
+                        and picked.hero is not None
+                        and picked.confidence >= 0.68
+                        and picked.hero.id != prev_lk.hero.id
+                    ):
+                        disagree += 1
+                if disagree >= 3:
+                    self._pro_locked_champs.clear()
+                    self._slot_cache.invalidate_prefix("pro_")
+
+            for lbl, rect, p_c, picked in raw_picks:
+                used_team = used_blue if lbl.startswith("蓝") else used_red
+                prev_locked = self._pro_locked_champs.get(lbl)
+                chosen: Optional[AnchoredSlot] = picked
+                if chosen is not None and chosen.hero is not None and chosen.hero.id in used_team:
+                    chosen = None
+                # Hold dead/occluded champion only when fresh observation is missing or weak (< 0.66)
+                if (
+                    prev_locked is not None
+                    and prev_locked.hero is not None
+                    and prev_locked.hero.id not in used_team
+                    and (
+                        chosen is None
+                        or (chosen.hero is not None and chosen.hero.id != prev_locked.hero.id and chosen.confidence < 0.66)
+                    )
+                ):
+                    chosen = AnchoredSlot(
+                        kind="hero",
+                        rect=rect,
+                        label=lbl,
+                        confidence=prev_locked.confidence,
+                        hero=prev_locked.hero,
+                    )
+                if chosen is not None and chosen.hero is not None:
+                    used_team.add(chosen.hero.id)
+                    if p_c is not None and chosen.confidence >= 0.68:
+                        self._pro_locked_champs[lbl] = chosen
+                        self._slot_cache.put(f"pro_c:{lbl}", p_c, chosen, chosen.confidence, rect)
+                    topbar_slots.append(chosen)
+
+        # Reject non-LoL coincidence if fewer than 4 of the 10 scoreboard portraits matched real LoL champions
+        if len(topbar_slots) < 4:
+            return AnchorSnapshot(viewport=viewport, timestamp=now, source="not_target_game")
+
+        match_pool_ids = {s.hero.id for s in topbar_slots if s.hero is not None}
+
+        # 2. Identify bottom-left focused Champion + emit [被动, Q, W, E, R] & 2 Summoner Spells!
+        focused_hero: Optional[HeroInfo] = None
+        focused_conf = 0.0
+        ability_slots: list[AnchoredSlot] = []
+        port_r, ab_rects, sm_rects = get_lol_pro_focused_rects(pro_anc)
+        if pro_anc.has_focused_card and h_mat is not None:
+            p_bl = self._crop_local(frame_bgr, viewport, port_r)
+            if p_bl is not None and float(p_bl.std()) >= 12.0:
+                qv = compute_ability_zncc_descriptor(upscale_sharpen_icon(p_bl, 56, 0.35))
+                scs = h_mat @ qv
+                top_i = np.argpartition(scs, -min(8, len(scs)))[-min(8, len(scs)) :]
+                ranked_bl = sorted(((float(scs[int(i)]), int(h_keys[int(i)])) for i in top_i), reverse=True)
+                best_tot = 0.0
+                for sc, hid in ranked_bl:
+                    tot = sc + (0.10 if hid in match_pool_ids else 0.0)
+                    if tot > best_tot and sc >= 0.54:
+                        best_tot = tot
+                        focused_hero = self.store.heroes.get(hid)
+                        focused_conf = min(0.99, sc)
+            if focused_hero is not None:
+                passive, qwer = _split_lol_abilities(focused_hero)
+                ab_list: list[Optional[AbilityInfo]] = [passive] + list(qwer) + [None] * max(0, 4 - len(qwer))
+                for (lbl, rect), ab in zip(ab_rects, ab_list[:5]):
+                    if ab is not None:
+                        ability_slots.append(
+                            AnchoredSlot(
+                                kind="ability",
+                                rect=rect,
+                                label=lbl,
+                                confidence=focused_conf,
+                                ability=ab,
+                                hero=focused_hero,
+                            )
+                        )
+            # Match the 2 bottom-left Summoner Spells (D, F) with 5-point +-1px micro-shift
+            sm_mat = self.store.summoner_index.matrix
+            sm_keys = self.store.summoner_index.keys
+            if sm_mat is not None:
+                for lbl, rect in sm_rects:
+                    sm_vecs: list[np.ndarray] = []
+                    for dy, dx in ((0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)):
+                        p_sm = self._crop_local(frame_bgr, viewport, Rect(rect.x + dx, rect.y + dy, rect.w, rect.h))
+                        if p_sm is not None and float(p_sm.std()) >= 14.0:
+                            sm_vecs.append(compute_ability_zncc_descriptor(upscale_sharpen_icon(p_sm, 48, 0.35)))
+                    if not sm_vecs:
+                        continue
+                    scs = (np.stack(sm_vecs, axis=0) @ sm_mat.T).max(axis=0)
+                    bi = int(np.argmax(scs))
+                    bsc = float(scs[bi])
+                    if bsc >= 0.58:
+                        sm_ab = self.store.summoners_by_id.get(sm_keys[bi])
+                        if sm_ab is not None:
+                            ability_slots.append(
+                                AnchoredSlot(
+                                    kind="ability",
+                                    rect=rect,
+                                    label=lbl,
+                                    confidence=min(0.99, bsc),
+                                    ability=sm_ab,
+                                    hero=focused_hero,
+                                )
+                            )
+
+        # Fallback active_hero to first scoreboard champion if bottom-left card is hidden (e.g. replay/teamfight)
+        if focused_hero is None and topbar_slots and topbar_slots[0].hero is not None:
+            focused_hero = topbar_slots[0].hero
+            focused_conf = topbar_slots[0].confidence
+
+        # 3. Scan all 70 Scoreboard Item / Trinket slots (Summoner's Rift filter + 5-point +-1px batched ZNCC!)
+        item_slots: list[AnchoredSlot] = []
+        inv_rects = get_lol_pro_scoreboard_item_rects(pro_anc)
+        it_mat = self.store.item_index.matrix
+        it_keys = self.store.item_index.keys
+        if (not fast_probe) and it_mat is not None:
+            # Lazily cache Summoner's Rift regular-item & trinket index slices (excludes Arena 6-digit 44xxxx/22xxxx!)
+            if not hasattr(self, "_pro_sr_item_mat") or self._pro_sr_item_src is not it_mat:
+                _trinket_ids = {"3340", "3363", "3364"}
+                sr_reg_idx = [i for i, k in enumerate(it_keys) if len(str(k)) <= 4 and str(k) not in _trinket_ids]
+                sr_tr_idx = [i for i, k in enumerate(it_keys) if str(k) in _trinket_ids]
+                self._pro_sr_item_src = it_mat
+                self._pro_sr_item_mat = it_mat[sr_reg_idx] if sr_reg_idx else it_mat
+                self._pro_sr_item_keys = [it_keys[i] for i in sr_reg_idx] if sr_reg_idx else it_keys
+                self._pro_tr_item_mat = it_mat[sr_tr_idx] if sr_tr_idx else it_mat
+                self._pro_tr_item_keys = [it_keys[i] for i in sr_tr_idx] if sr_tr_idx else it_keys
+
+            reg_meta: list[tuple[str, Rect, np.ndarray]] = []
+            reg_vecs: list[np.ndarray] = []
+            tr_meta: list[tuple[str, Rect, np.ndarray]] = []
+            tr_vecs: list[np.ndarray] = []
+            for lbl, rect in inv_rects:
+                p_it = self._crop_local(frame_bgr, viewport, rect)
+                if p_it is None:
+                    continue
+                ih_c, ic_c = self._slot_cache.get(
+                    f"pro_it:{lbl}", p_it, rect, mad_thr=5.5, cos_thr=0.965, min_lock_conf=0.66, allow_none_lock=True
+                )
+                if ih_c:
+                    if isinstance(ic_c, AnchoredSlot):
+                        item_slots.append(ic_c)
+                    continue
+                # Fast empty dark slot reject (< 0.01ms)
+                if float(p_it.std()) < 16.0 or float(p_it.mean()) < 22.0:
+                    self._slot_cache.put(f"pro_it:{lbl}", p_it, None, 1.0, rect)
+                    continue
+                if "饰品" in lbl:
+                    tr_meta.append((lbl, rect, p_it))
+                    tr_vecs.append(compute_ability_zncc_descriptor(upscale_sharpen_icon(p_it, 40, 0.35)))
+                else:
+                    reg_meta.append((lbl, rect, p_it))
+                    reg_vecs.append(compute_ability_zncc_descriptor(upscale_sharpen_icon(p_it, 40, 0.35)))
+
+            if tr_vecs:
+                tr_sc = np.stack(tr_vecs, axis=0) @ self._pro_tr_item_mat.T
+                tr_bi = np.argmax(tr_sc, axis=1)
+                for row_i, (lbl, rect, p_it) in enumerate(tr_meta):
+                    bi = int(tr_bi[row_i])
+                    bsc = float(tr_sc[row_i, bi])
+                    if bsc >= 0.62:
+                        it_obj = self.store.items_by_short.get(self._pro_tr_item_keys[bi])
+                        if it_obj is not None:
+                            sl = AnchoredSlot(
+                                kind="item",
+                                rect=rect,
+                                label=lbl,
+                                confidence=min(0.99, bsc),
+                                item=it_obj,
+                            )
+                            self._slot_cache.put(f"pro_it:{lbl}", p_it, sl, bsc, rect)
+                            item_slots.append(sl)
+                    else:
+                        self._slot_cache.put(f"pro_it:{lbl}", p_it, None, 0.9, rect)
+
+            if reg_vecs:
+                # Stage 1: fast 1-point center batch (~8ms for 35 icons); Stage 2: 4-neighbor +-1px ONLY on borderline [0.48..0.72]
+                reg_sc = np.stack(reg_vecs, axis=0) @ self._pro_sr_item_mat.T
+                reg_bi = np.argmax(reg_sc, axis=1)
+                refine_idx: list[int] = []
+                refine_vecs: list[np.ndarray] = []
+                refine_spans: list[tuple[int, int, int]] = []
+                for row_i, (lbl, rect, p_it) in enumerate(reg_meta):
+                    bsc = float(reg_sc[row_i, int(reg_bi[row_i])])
+                    if 0.48 <= bsc < 0.72:
+                        v0 = len(refine_vecs)
+                        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            s2 = self._crop_local(frame_bgr, viewport, Rect(rect.x + dx, rect.y + dy, rect.w, rect.h))
+                            if s2 is not None and s2.size > 0:
+                                refine_vecs.append(compute_ability_zncc_descriptor(upscale_sharpen_icon(s2, 40, 0.35)))
+                        if len(refine_vecs) > v0:
+                            refine_idx.append(row_i)
+                            refine_spans.append((row_i, v0, len(refine_vecs)))
+                refined_best: dict[int, tuple[int, float]] = {}
+                if refine_vecs:
+                    ref_sc = np.stack(refine_vecs, axis=0) @ self._pro_sr_item_mat.T
+                    for row_i, v0, v1 in refine_spans:
+                        mr = ref_sc[v0:v1].max(axis=0)
+                        rbi = int(np.argmax(mr))
+                        refined_best[row_i] = (rbi, float(mr[rbi]))
+
+                for row_i, (lbl, rect, p_it) in enumerate(reg_meta):
+                    bi = int(reg_bi[row_i])
+                    bsc = float(reg_sc[row_i, bi])
+                    if row_i in refined_best and refined_best[row_i][1] > bsc:
+                        bi, bsc = refined_best[row_i]
+                    if bsc >= 0.66:
+                        it_obj = self.store.items_by_short.get(self._pro_sr_item_keys[bi])
+                        if it_obj is not None:
+                            sl = AnchoredSlot(
+                                kind="item",
+                                rect=rect,
+                                label=lbl,
+                                confidence=min(0.99, bsc),
+                                item=it_obj,
+                            )
+                            self._slot_cache.put(f"pro_it:{lbl}", p_it, sl, bsc, rect)
+                            item_slots.append(sl)
+                    else:
+                        self._slot_cache.put(f"pro_it:{lbl}", p_it, None, 0.9, rect)
+
+        return AnchorSnapshot(
+            viewport=viewport,
+            active_hero=focused_hero,
+            active_hero_confidence=round(focused_conf, 3),
+            ability_slots=ability_slots,
+            item_slots=item_slots,
+            topbar_slots=topbar_slots,
+            inventory_slot_rects=inv_rects,
+            detected_match_hero_ids=sorted(match_pool_ids),
+            source=f"LoL职业赛事·{len(topbar_slots)}英雄+{len(item_slots)}装备",
+            timestamp=now,
+        )
+
     def anchor_viewport(
         self,
         frame_bgr: np.ndarray,
@@ -1396,6 +1711,13 @@ class LoLAdapter(GameAdapter):
         now = time.monotonic()
         if not self.store.heroes:
             return AnchorSnapshot(viewport=viewport, timestamp=now, source="no_data")
+
+        # Step 0A: Check Pro Esports Broadcast Spectator HUD (LPL/LCK/MSI/Worlds 5v5 bottom scoreboard) FIRST!
+        pro_anc = detect_lol_pro_spectator_anchor(frame_bgr, viewport)
+        if pro_anc is not None:
+            pro_snap = self._anchor_pro_spectator(frame_bgr, viewport, pro_anc, now, fast_probe=fast_probe)
+            if pro_snap.source != "not_target_game":
+                return pro_snap
 
         detected_anchor = detect_lol_bottom_hud_anchor(frame_bgr, viewport)
         hud_anchor = detected_anchor

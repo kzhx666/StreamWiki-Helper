@@ -32,7 +32,7 @@ from src.games.base import GameAdapter
 from src.games.dbd.hud_layout import detect_dbd_perk_diamonds
 from src.games.dota2.hud_layout import detect_bottom_hud_anchor
 from src.games.hearthstone.hud_layout import detect_hearthstone_hud_anchor
-from src.games.lol.hud_layout import detect_lol_bottom_hud_anchor
+from src.games.lol.hud_layout import detect_lol_bottom_hud_anchor, detect_lol_pro_spectator_anchor
 from src.games.tft.hud_layout import detect_hex_augment_rects, detect_tft_left_hud_anchor
 from src.games.valorant.hud_layout import detect_valorant_hud_anchor
 
@@ -162,12 +162,21 @@ def _probe_single_game(
         adapter.reset_anchor_lock()
         return None
 
-    # ── 3. 英雄联盟 / 海克斯大乱斗 (LoL) ──
+    # ── 3. 英雄联盟 / 海克斯大乱斗 / 职业赛事观赛 (LoL) ──
     if gid == "lol":
-        if detect_lol_bottom_hud_anchor(frame_bgr, viewport) is None:
+        is_pro_lol = detect_lol_pro_spectator_anchor(frame_bgr, viewport) is not None
+        if (not is_pro_lol) and detect_lol_bottom_hud_anchor(frame_bgr, viewport) is None:
             return None
         adapter.reset_anchor_lock()
         snap = adapter.anchor_viewport(frame_bgr, viewport, scan_topbar=False, fast_probe=True)
+        if is_pro_lol and snap.source != "not_target_game" and len(snap.topbar_slots) >= 5:
+            return GameDetectionResult(
+                game_id="lol",
+                score=min(0.99, 0.84 + 0.015 * len(snap.topbar_slots)),
+                title_matched=title_ok,
+                reason=f"LoL职业赛事({len(snap.topbar_slots)}/10英雄)",
+                snapshot=snap,
+            )
         if (
             snap.source != "not_target_game"
             and snap.active_hero is not None
@@ -383,9 +392,12 @@ def _quick_fingerprint_candidates(
         if detect_hearthstone_hud_anchor(frame_bgr, viewport) is not None:
             _add(92, "hearthstone")
 
-    # 5. LoL bottom green HP + resource bar + bronze pillar (~2ms)
+    # 5. LoL bottom green HP + resource bar + bronze pillar OR Pro Esports 5v5 scoreboard (~1.5ms)
     if "lol" in adapters and "lol" != exclude_game_id:
-        if detect_lol_bottom_hud_anchor(frame_bgr, viewport) is not None:
+        if (
+            detect_lol_pro_spectator_anchor(frame_bgr, viewport) is not None
+            or detect_lol_bottom_hud_anchor(frame_bgr, viewport) is not None
+        ):
             _add(91, "lol")
 
     # 6. DOTA 2 bottom HUD anchor (~2ms)
