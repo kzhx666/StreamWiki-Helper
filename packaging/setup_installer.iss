@@ -1,4 +1,4 @@
-#define MyAppName "观赛百科助手"
+﻿#define MyAppName "观赛百科助手"
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
 #endif
