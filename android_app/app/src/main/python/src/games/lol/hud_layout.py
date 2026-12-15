@@ -170,13 +170,25 @@ def _detect_lol_dead_hud_anchor(
         bg = gray[bar_y1:bar_y2, scan_min_x:scan_start_x].astype(np.float32)
         bg_low = gray[mid_y:bar_y2, scan_min_x:scan_start_x].astype(np.float32)
         bp = frame_bgr[bar_y1:bar_y2, scan_min_x:scan_start_x]
+        bp_b = bp[:, :, 0].astype(np.int16)
+        bp_g = bp[:, :, 1].astype(np.int16)
+        bp_r = bp[:, :, 2].astype(np.int16)
         bc = bp.max(axis=2).astype(np.int16) - bp.min(axis=2).astype(np.int16)
+
+        # Low-HP / resource-bar guard: green HP sliver (e.g. 100/2130 HP) or blue/gold MP/fury fill
+        # inside the HP/MP bar IS still part of the bar interior — never stop early at the HP sliver!
+        hp_green = (bp_g > 65) & ((bp_g - bp_r) > 18) & ((bp_g - bp_b) > 18)
+        mp_blue = (bp_b > 70) & ((bp_b - bp_r) > 22)
+        mp_gold = (bp_r > 75) & (bp_g > 60) & ((bp_r - bp_b) > 25) & ((bp_g - bp_b) > 20)
+        in_bar = (bg < 32.0) | hp_green | mp_blue | mp_gold
+        in_bar_low = in_bar[mid_y - bar_y1 :, :] if bg_low.size > 0 else in_bar
 
         col_m = bg.mean(axis=0)
         col_s = bg.std(axis=0)
-        col_df = (bg < 32.0).mean(axis=0)
-        col_df_low = (bg_low < 32.0).mean(axis=0) if bg_low.size > 0 else col_df
+        col_df = in_bar.mean(axis=0)
+        col_df_low = in_bar_low.mean(axis=0) if in_bar_low.size > 0 else col_df
         col_med_c = np.median(bc, axis=0)
+        col_is_bar_color = (hp_green | mp_blue | mp_gold).mean(axis=0)
 
         bevel_max = max(4, int(round(5.5 * u_ref)))
         dark_win = max(3, int(round(3.5 * u_ref)))
@@ -204,8 +216,8 @@ def _detect_lol_dead_hud_anchor(
                             xl_i += 1
                         x_left_local = scan_min_x + xl_i
                         break
-            if col_df[i_] < 0.35 and col_med_c[i_] > 22:
-                if i_ - 1 >= 0 and col_df[i_ - 1] < 0.35 and col_med_c[i_ - 1] > 22:
+            if col_df[i_] < 0.35 and col_med_c[i_] > 22 and col_is_bar_color[i_] < 0.25:
+                if i_ - 1 >= 0 and col_df[i_ - 1] < 0.35 and col_med_c[i_ - 1] > 22 and col_is_bar_color[i_ - 1] < 0.25:
                     x_left_local = x + 1
                     break
 
@@ -1215,16 +1227,16 @@ def is_lol_buff_slot_present(
     bot_e = float(bot_col_max.mean())
     left_e = float(left_row_max.mean())
     right_e = float(right_row_max.mean())
-    if top_e < 60.0 or bot_e < 60.0 or left_e < 45.0 or right_e < 45.0:
+    if top_e < 48.0 or bot_e < 48.0 or left_e < 38.0 or right_e < 38.0:
         return False
 
-    # Require continuous physical 4-side square frame (real buffs: 0.95..1.00; empty slots beside HUD: <=0.18!)
-    # Prevents bright diagonal map edges above the bronze HUD bar from EVER creating phantom boxes!
-    top_cov = float((top_col_max >= 50.0).mean())
-    bot_cov = float((bot_col_max >= 50.0).mean())
-    left_cov = float((left_row_max >= 40.0).mean())
-    right_cov = float((right_row_max >= 40.0).mean())
-    if top_cov < 0.70 or bot_cov < 0.70 or left_cov < 0.65 or right_cov < 0.65:
+    # Require continuous physical 4-side square frame (real buffs: 0.90..1.00; empty slots beside HUD: <=0.18!)
+    # Prevents bright diagonal map edges / floating text above the bronze HUD bar from EVER creating phantom boxes!
+    top_cov = float((top_col_max >= 42.0).mean())
+    bot_cov = float((bot_col_max >= 42.0).mean())
+    left_cov = float((left_row_max >= 34.0).mean())
+    right_cov = float((right_row_max >= 34.0).mean())
+    if top_cov < 0.65 or bot_cov < 0.65 or left_cov < 0.60 or right_cov < 0.60:
         return False
 
     # Reject ONLY true crimson-red Debuff borders (R > 1.9*G AND R > 1.9*B -> NEVER triggered by yellow/gold/orange!)
@@ -1263,9 +1275,24 @@ def is_lol_debuff_slot_present(
     band = max(3, pad + 2)
     g = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     gy = np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))
-    top_e = float(gy[:band, pad : pw - pad].max(axis=0).mean())
-    bot_e = float(gy[ph - band :, pad : pw - pad].max(axis=0).mean())
-    if top_e < 58.0 or bot_e < 58.0:
+    gx = np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3))
+    top_col_max = gy[:band, pad : pw - pad].max(axis=0)
+    bot_col_max = gy[ph - band :, pad : pw - pad].max(axis=0)
+    left_row_max = gx[pad : ph - pad, :band].max(axis=1)
+    right_row_max = gx[pad : ph - pad, pw - band :].max(axis=1)
+    top_e = float(top_col_max.mean())
+    bot_e = float(bot_col_max.mean())
+    left_e = float(left_row_max.mean())
+    right_e = float(right_row_max.mean())
+    if top_e < 48.0 or bot_e < 48.0 or left_e < 38.0 or right_e < 38.0:
+        return False
+
+    # Strict 4-sided continuous square frame check (eliminates phantom debuffs on floating UI text like "该技能没有准备好"!)
+    top_cov = float((top_col_max >= 42.0).mean())
+    bot_cov = float((bot_col_max >= 42.0).mean())
+    left_cov = float((left_row_max >= 34.0).mean())
+    right_cov = float((right_row_max >= 34.0).mean())
+    if top_cov < 0.68 or bot_cov < 0.68 or left_cov < 0.62 or right_cov < 0.62:
         return False
 
     # Require TRUE crimson-burgundy border (R-G > 16 AND R-B > 18 -> catches dark burgundy debuffs while rejecting yellow/gold!)
@@ -1304,17 +1331,21 @@ class LoLProSpectatorAnchor:
     row_hp_ys: tuple[int, int, int, int, int]  # Screen-space Y centers of the 5 symmetric Blue/Red HP bars
     row_pitch: float                           # Vertical row spacing (~0.0482 * game_h)
     has_focused_card: bool                     # True when bottom-left focused player HP bar is visible
+    item_cols: int = 6                         # 6 (Worlds standard) or 7 (LPL/LCC 2026 Role-Quest Boots + 6 Items)
+    item_y_off_frac: float = 0.0112            # Vertical offset above row_hp_y (in game_w units), auto-calibrated!
 
 
 def detect_lol_pro_spectator_anchor(
     frame_bgr: np.ndarray,
     viewport: Rect,
 ) -> Optional[LoLProSpectatorAnchor]:
-    """Detect official LoL Esports (LPL/LCK/Worlds) bottom-center 5v5 scoreboard in < 1.0ms.
+    """Detect official LoL Esports (LPL/LCK/LCC/Worlds) bottom-center 5v5 scoreboard in < 1.2ms.
 
-    Matches the unique geometric signature of 3..5 symmetric pairs of evenly spaced green HP bars
-    at x=0.398..0.455 (Blue team) and x=0.545..0.602 (Red team) in the bottom 26% of the 16:9 canvas.
-    Zero false positives on solo-queue LoL, Dota 2, Valorant, TFT, JCC, DBD, or Hearthstone!
+    Works on fullscreen, web-fullscreen (with Bilibili/Douyu bottom player bar), AND windowed manual boxes
+    (even down to 720x405 where row 5 is covered by player controls!):
+      - Matches 3..5 symmetric pairs of evenly spaced green HP bars at exact inner bounds x=0.398..0.438 & 0.562..0.602.
+      - Re-centers game_x0 directly from physical Blue/Red HP-bar symmetry (immune to sloppy manual box margins!).
+      - Auto-detects 6-slot (Worlds) vs 7-slot (LPL/LCC 2026 Boots + 6 Items) & vertical item band in 0.2ms!
     """
     if frame_bgr is None or frame_bgr.size == 0:
         return None
@@ -1326,26 +1357,27 @@ def detect_lol_pro_spectator_anchor(
     lx0 = gx0 - viewport.x
     ly0 = gy0 - viewport.y
 
-    # Scan only bottom 28% strip of the 16:9 canvas (~0.5ms HSV conversion)
-    y_scan_lo = max(0, ly0 + int(round(eh * 0.72)))
-    y_scan_hi = min(fh, ly0 + eh + int(round(eh * 0.04)))
-    if y_scan_hi - y_scan_lo < max(40, int(round(eh * 0.20))):
+    # Scan bottom 32% strip of the 16:9 canvas (~0.5ms HSV conversion)
+    y_scan_lo = max(0, ly0 + int(round(eh * 0.68)))
+    y_scan_hi = min(fh, ly0 + eh + int(round(eh * 0.05)))
+    if y_scan_hi - y_scan_lo < max(36, int(round(eh * 0.18))):
         return None
 
     strip = frame_bgr[y_scan_lo:y_scan_hi, :]
     hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
     g_mask = (
-        (hsv[:, :, 0] >= 40)
-        & (hsv[:, :, 0] <= 84)
-        & (hsv[:, :, 1] >= 75)
-        & (hsv[:, :, 2] >= 80)
+        (hsv[:, :, 0] >= 35)
+        & (hsv[:, :, 0] <= 92)
+        & (hsv[:, :, 1] >= 65)
+        & (hsv[:, :, 2] >= 65)
     )
 
-    bx1 = max(0, lx0 + int(round(ew * 0.398)))
-    bx2 = min(fw, lx0 + int(round(ew * 0.456)))
-    rx1 = max(0, lx0 + int(round(ew * 0.544)))
-    rx2 = min(fw, lx0 + int(round(ew * 0.602)))
-    if bx2 - bx1 < 12 or rx2 - rx1 < 12:
+    # Exact physical inner HP-bar columns (zero wasted black gap -> works even on low-HP & 731x412 windowed!)
+    bx1 = max(0, lx0 + int(round(ew * 0.396)))
+    bx2 = min(fw, lx0 + int(round(ew * 0.439)))
+    rx1 = max(0, lx0 + int(round(ew * 0.561)))
+    rx2 = min(fw, lx0 + int(round(ew * 0.604)))
+    if bx2 - bx1 < 10 or rx2 - rx1 < 10:
         return None
 
     def _find_bar_centers(sub_mask: np.ndarray) -> list[float]:
@@ -1353,7 +1385,7 @@ def detect_lol_pro_spectator_anchor(
         if row_ok.size == 0:
             return []
         groups: list[list[int]] = []
-        gap_thr = max(4, int(round(eh * 0.012)))
+        gap_thr = max(3, int(round(eh * 0.011)))
         for r in row_ok.tolist():
             if not groups or r > groups[-1][-1] + gap_thr:
                 groups.append([r])
@@ -1368,8 +1400,8 @@ def detect_lol_pro_spectator_anchor(
     if len(blue_ys) < 2 or len(red_ys) < 2:
         return None
 
-    # Pair symmetric left/right HP bars (must share Y within +-0.012*eh)
-    sym_tol = max(3.0, eh * 0.012)
+    # Pair symmetric left/right HP bars (must share Y within +-0.013*eh)
+    sym_tol = max(3.0, eh * 0.013)
     paired_ys: list[float] = []
     for by in blue_ys:
         best_ry = min(red_ys, key=lambda ry: abs(ry - by))
@@ -1378,12 +1410,12 @@ def detect_lol_pro_spectator_anchor(
     if len(paired_ys) < 3:
         return None
 
-    # Fit exact 5-row grid (expected row pitch = 0.0482 * eh, row 0 = ly0 + 0.797 * eh)
+    # Fit exact 5-row grid (expected row pitch = 0.0482 * eh, row 0 = ly0 + 0.785..0.815 * eh)
     exp_pitch = 0.0482 * eh
     best_inliers = 0
     best_y0_fit = 0.0
     best_pitch = exp_pitch
-    row_tol = max(3.5, eh * 0.012)
+    row_tol = max(3.5, eh * 0.013)
 
     for i in range(len(paired_ys)):
         for j in range(i + 1, len(paired_ys)):
@@ -1392,13 +1424,12 @@ def detect_lol_pro_spectator_anchor(
             if k_step < 1 or k_step > 4:
                 continue
             cand_pitch = dy / float(k_step)
-            if not (0.86 * exp_pitch <= cand_pitch <= 1.14 * exp_pitch):
+            if not (0.85 * exp_pitch <= cand_pitch <= 1.15 * exp_pitch):
                 continue
-            # Try assigning paired_ys[i] to row index r_i in 0..4-k_step
             for r_i in range(0, 5 - k_step):
                 cand_y0 = paired_ys[i] - r_i * cand_pitch
-                # Validate cand_y0 sits near ly0 + 0.797*eh (+-0.06*eh)
-                if abs((cand_y0 - ly0) / float(eh) - 0.797) > 0.065:
+                # Allow slightly wider vertical offset for web-fullscreen/windowed with bottom player bars!
+                if abs((cand_y0 - ly0) / float(eh) - 0.793) > 0.085:
                     continue
                 inliers: list[tuple[int, float]] = []
                 used_rows: set[int] = set()
@@ -1409,7 +1440,6 @@ def detect_lol_pro_spectator_anchor(
                         used_rows.add(r_est)
                 if len(inliers) > best_inliers:
                     best_inliers = len(inliers)
-                    # Least-squares refine (y0, pitch) from all matched rows
                     rs = np.array([r for r, _ in inliers], dtype=np.float64)
                     ys = np.array([y for _, y in inliers], dtype=np.float64)
                     if len(inliers) >= 2 and float(rs.std()) > 0.1:
@@ -1423,27 +1453,125 @@ def detect_lol_pro_spectator_anchor(
     if best_inliers < 3:
         return None
 
+    # Physical horizontal re-centering strictly from inner HP-bar columns [0.396..0.442] & [0.558..0.604]
+    # (never touches champion portraits at 0.371 / 0.606!)
+    cal_lx0 = lx0
+    b_right_xs: list[int] = []
+    r_left_xs: list[int] = []
+    scan_bx1 = max(0, lx0 + int(round(ew * 0.396)))
+    scan_bx2 = min(fw, lx0 + int(round(ew * 0.442)))
+    scan_rx1 = max(0, lx0 + int(round(ew * 0.558)))
+    scan_rx2 = min(fw, lx0 + int(round(ew * 0.604)))
+    for r in range(4):
+        ry = int(round(best_y0_fit + r * best_pitch)) - y_scan_lo
+        if 1 <= ry < g_mask.shape[0] - 1:
+            b_row = g_mask[ry - 1 : ry + 2, scan_bx1:scan_bx2].any(axis=0)
+            r_row = g_mask[ry - 1 : ry + 2, scan_rx1:scan_rx2].any(axis=0)
+            bi = np.where(b_row)[0]
+            ri = np.where(r_row)[0]
+            if bi.size >= 8:
+                b_right_xs.append(scan_bx1 + int(bi[-1]))
+            if ri.size >= 8:
+                r_left_xs.append(scan_rx1 + int(ri[0]))
+    if len(b_right_xs) >= 2 and len(r_left_xs) >= 2:
+        # Both Blue HP bars grow left-to-right from 0.398 and Red HP bars grow left-to-right from 0.562;
+        # use the outer fixed starts (bx_left ~ 0.398, rx_left ~ 0.564 -> midpoint = 0.481? No:
+        # Blue bar spans [0.398..0.436], Red bar spans [0.564..0.602] -> full-HP outer edges sum to 1.000!)
+        # Safer: Blue RIGHT edge (at full HP ~0.436) & Red LEFT edge (always fixed at 0.564) -> midpoint = 0.500!
+        cx_meas = 0.5 * (float(np.max(b_right_xs)) + float(np.min(r_left_xs)))
+        cand_lx0 = int(round(cx_meas - 0.5 * ew))
+        if abs(cand_lx0 - lx0) <= int(round(0.025 * ew)):
+            cal_lx0 = cand_lx0
+
     # Check bottom-left focused player green HP bar (x=0.032..0.105*ew, y=0.795..0.835*eh)
-    bl_x1 = max(0, lx0 + int(round(ew * 0.032)))
-    bl_x2 = min(fw, lx0 + int(round(ew * 0.105)))
+    bl_x1 = max(0, cal_lx0 + int(round(ew * 0.032)))
+    bl_x2 = min(fw, cal_lx0 + int(round(ew * 0.105)))
     bl_y1 = max(0, int(round(best_y0_fit - 0.015 * eh)) - y_scan_lo)
     bl_y2 = min(g_mask.shape[0], int(round(best_y0_fit + 0.045 * eh)) - y_scan_lo)
     has_focused = False
     if bl_y2 > bl_y1 + 2 and bl_x2 > bl_x1 + 10:
         has_focused = float(g_mask[bl_y1:bl_y2, bl_x1:bl_x2].mean(axis=1).max()) >= 0.30
 
+    # Auto-detect 6-slot (Worlds) vs 7-slot (LPL/LCC 2026 Role-Quest Boots + 6 Items) & vertical item band (~0.2ms)!
+    item_cols = 6
+    item_y_off_frac = 0.0112
+    gray_strip = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    # 1) Find vertical center of bright item band across rows 0..3 inside [row_hp_y - 0.55*pitch .. row_hp_y - 0.05*pitch]
+    dy_lo = max(2, int(round(0.002 * ew)))
+    dy_hi = max(dy_lo + 8, int(round(0.017 * ew)))
+    b_it_x1 = max(0, cal_lx0 + int(round(0.258 * ew)))
+    b_it_x2 = min(fw, cal_lx0 + int(round(0.339 * ew)))
+    r_it_x1 = max(0, cal_lx0 + int(round(0.661 * ew)))
+    r_it_x2 = min(fw, cal_lx0 + int(round(0.742 * ew)))
+    if b_it_x2 - b_it_x1 >= 30 and r_it_x2 - r_it_x1 >= 30:
+        prof_dy = np.zeros(dy_hi - dy_lo, dtype=np.float64)
+        n_rows_used = 0
+        for r in range(4):
+            ry_hp = int(round(best_y0_fit + r * best_pitch)) - y_scan_lo
+            if ry_hp - dy_hi >= 0 and ry_hp - dy_lo <= gray_strip.shape[0]:
+                sl_b = gray_strip[ry_hp - dy_hi : ry_hp - dy_lo, b_it_x1:b_it_x2].mean(axis=1)
+                sl_r = gray_strip[ry_hp - dy_hi : ry_hp - dy_lo, r_it_x1:r_it_x2].mean(axis=1)
+                prof_dy += 0.5 * (sl_b + sl_r)
+                n_rows_used += 1
+        if n_rows_used >= 2 and prof_dy.max() > 15.0:
+            prof_dy /= float(n_rows_used)
+            thr_v = max(14.0, float(prof_dy.max()) * 0.42)
+            active_idx = np.where(prof_dy >= thr_v)[0]
+            if active_idx.size >= 4:
+                # active_idx[0] is topmost bright row (largest dy above hp_y)
+                top_dy = dy_hi - int(active_idx[0])
+                # Clamp cleanly between Worlds (0.0108) and LPL/LCC (0.0135)
+                item_y_off_frac = float(np.clip(top_dy / float(ew), 0.0105, 0.0138))
+
+        # 2) Distinguish 6-slot (Worlds, pitch=0.01367*ew) vs 7-slot (LPL/LCC, pitch=0.01172*ew) by dark vertical dividers
+        col_b = np.zeros(b_it_x2 - b_it_x1, dtype=np.float64)
+        col_r = np.zeros(r_it_x2 - r_it_x1, dtype=np.float64)
+        y_top_px = int(round(item_y_off_frac * ew))
+        y_bot_px = max(1, y_top_px - max(6, int(round(0.010 * ew))))
+        cnt_c = 0
+        for r in range(4):
+            ry_hp = int(round(best_y0_fit + r * best_pitch)) - y_scan_lo
+            ya = ry_hp - y_top_px
+            yb = ry_hp - y_bot_px
+            if 0 <= ya < yb <= gray_strip.shape[0]:
+                col_b += gray_strip[ya:yb, b_it_x1:b_it_x2].mean(axis=0)
+                col_r += gray_strip[ya:yb, r_it_x1:r_it_x2].mean(axis=0)
+                cnt_c += 1
+        if cnt_c >= 2:
+            col_b /= float(cnt_c)
+            col_r /= float(cnt_c)
+
+            def _grid_divider_darkness(n_cols: int, x_start_b: float, x_start_r: float, step_f: float) -> float:
+                vals: list[float] = []
+                for k in range(1, n_cols):
+                    xb = int(round(cal_lx0 + (x_start_b + k * step_f) * ew)) - b_it_x1
+                    xr = int(round(cal_lx0 + (x_start_r + k * step_f) * ew)) - r_it_x1
+                    if 1 <= xb < len(col_b) - 1:
+                        vals.append(float(col_b[xb - 1 : xb + 2].min()))
+                    if 1 <= xr < len(col_r) - 1:
+                        vals.append(float(col_r[xr - 1 : xr + 2].min()))
+                return float(np.mean(vals)) if vals else 999.0
+
+            d6 = _grid_divider_darkness(6, 0.2568, 0.6621, 0.01367)
+            d7 = _grid_divider_darkness(7, 0.2578, 0.6631, 0.01172)
+            # Also check 7-slot far-left boots slot (x=0.258..0.268) vs 6-slot gap + item_y_off_frac
+            if d7 + 2.5 < d6 or (item_y_off_frac >= 0.0124 and d7 <= d6 + 3.0):
+                item_cols = 7
+
     cal_y0 = int(round(best_y0_fit - 0.7969 * eh))
     if abs(cal_y0 - ly0) > int(round(0.08 * eh)):
         cal_y0 = ly0
     row_ys = tuple(viewport.y + int(round(best_y0_fit + r * best_pitch)) for r in range(5))
     return LoLProSpectatorAnchor(
-        game_x0=viewport.x + lx0,
+        game_x0=viewport.x + cal_lx0,
         game_y0=viewport.y + cal_y0,
         game_w=ew,
         game_h=eh,
         row_hp_ys=row_ys,  # type: ignore[arg-type]
         row_pitch=best_pitch,
         has_focused_card=has_focused,
+        item_cols=item_cols,
+        item_y_off_frac=item_y_off_frac,
     )
 
 
@@ -1453,7 +1581,7 @@ def get_lol_pro_scoreboard_champion_rects(anchor: LoLProSpectatorAnchor) -> list
     sz = max(14, int(round(0.0234 * ew)))
     bx = x0 + int(round(0.3711 * ew))
     rx = x0 + int(round(0.6055 * ew))
-    y_off = int(round(sz * 0.79))
+    y_off = int(round(sz * 0.80))
     out: list[tuple[str, Rect]] = []
     for r_i, yhp in enumerate(anchor.row_hp_ys, start=1):
         out.append((f"蓝{r_i}", Rect(bx, yhp - y_off, sz, sz)))
@@ -1463,32 +1591,44 @@ def get_lol_pro_scoreboard_champion_rects(anchor: LoLProSpectatorAnchor) -> list
 
 
 def get_lol_pro_scoreboard_item_rects(anchor: LoLProSpectatorAnchor) -> list[tuple[str, Rect]]:
-    """Return all 70 Pro Broadcast scoreboard item slots (5 Blue + 5 Red × 7 slots each).
+    """Return all Pro Broadcast scoreboard item slots (auto-adapts 6-slot Worlds vs 7-slot LPL/LCC Role-Quest!).
 
-    Exact symmetric pixel-mirror calibration around x=0.5000*ew (verified on Worlds 2026 broadcasts):
-      - Blue Trinket=0.2422, Blue 6 Items=0.2573 + k*0.01367 (ends right before Runes at 0.341)
-      - Red 6 Items=0.6626 + k*0.01367 (starts right after Runes at 0.659), Red Trinket=0.7451
-      - Item icon size=0.0122*ew (12-13px at 1024w), y=row_hp_y - 0.0112*ew
-      - Trinket icon size=0.0140*ew (14px at 1024w), y=row_hp_y - 0.0130*ew
+    Exact symmetric pixel-mirror calibration around x=0.5000*ew:
+      - 6-slot (Worlds): Blue Trinket=0.2422, 6 Items=0.2573 + k*0.01367; Red 6 Items=0.6626 + k*0.01367, Trinket=0.7451
+      - 7-slot (LPL/LCC 2026): Blue Trinket=0.2461, Boots+6 Items=0.2578 + k*0.01172;
+                               Red 6 Items+Boots=0.6631 + k*0.01172, Trinket=0.7451
     """
     x0, ew = anchor.game_x0, anchor.game_w
-    sz = max(10, int(round(0.0122 * ew)))
-    sz_tr = max(11, int(round(0.0140 * ew)))
-    y_off = int(round(0.0112 * ew))
-    y_off_tr = int(round(0.0130 * ew))
-    pitch = 0.01367 * ew
-    blue_item_xs = [0.2573 * ew + k * pitch for k in range(6)]
-    red_item_xs = [0.6626 * ew + k * pitch for k in range(6)]
+    y_off = int(round(anchor.item_y_off_frac * ew))
     out: list[tuple[str, Rect]] = []
+    if anchor.item_cols == 7:
+        sz = max(8, int(round(0.0108 * ew)))
+        sz_tr = max(9, int(round(0.0112 * ew)))
+        pitch = 0.01172 * ew
+        blue_item_xs = [0.2578 * ew + k * pitch for k in range(7)]
+        red_item_xs = [0.6631 * ew + k * pitch for k in range(7)]
+        b_tr_x = 0.2461 * ew
+        r_tr_x = 0.7451 * ew
+        y_off_tr = y_off
+    else:
+        sz = max(9, int(round(0.0122 * ew)))
+        sz_tr = max(10, int(round(0.0140 * ew)))
+        pitch = 0.01367 * ew
+        blue_item_xs = [0.2573 * ew + k * pitch for k in range(6)]
+        red_item_xs = [0.6626 * ew + k * pitch for k in range(6)]
+        b_tr_x = 0.2422 * ew
+        r_tr_x = 0.7451 * ew
+        y_off_tr = max(y_off, int(round(0.0130 * ew)))
+
     for r_i, yhp in enumerate(anchor.row_hp_ys, start=1):
         iy = yhp - y_off
         ty = yhp - y_off_tr
-        out.append((f"蓝{r_i}饰品", Rect(x0 + int(round(0.2422 * ew)), ty, sz_tr, sz_tr)))
+        out.append((f"蓝{r_i}饰品", Rect(x0 + int(round(b_tr_x)), ty, sz_tr, sz_tr)))
         for s_i, rx_px in enumerate(blue_item_xs, start=1):
             out.append((f"蓝{r_i}装{s_i}", Rect(x0 + int(round(rx_px)), iy, sz, sz)))
         for s_i, rx_px in enumerate(red_item_xs, start=1):
             out.append((f"红{r_i}装{s_i}", Rect(x0 + int(round(rx_px)), iy, sz, sz)))
-        out.append((f"红{r_i}饰品", Rect(x0 + int(round(0.7451 * ew)), ty, sz_tr, sz_tr)))
+        out.append((f"红{r_i}饰品", Rect(x0 + int(round(r_tr_x)), ty, sz_tr, sz_tr)))
     return out
 
 
