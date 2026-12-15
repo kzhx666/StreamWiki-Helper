@@ -41,9 +41,10 @@ def _detect_lol_dead_hud_anchor(
       4. Crisp 1-2px vertical bronze LEFT wall of the HP/MP container (never walks into the purple XP ring!)
     """
     fh, fw = frame_bgr.shape[:2]
-    y_start = max(0, int(fh * (0.76 if fh >= int(fw * 0.45) else 0.65)))
-    x_lo = max(0, int(fw * 0.22))
-    x_hi = min(fw, int(fw * 0.78))
+    # Allow non-fullscreen browser players whose bottom HUD sits above gift bar + taskbar (down to 0.68*fh)
+    y_start = max(0, int(fh * (0.68 if fh >= int(fw * 0.45) else 0.55)))
+    x_lo = max(0, int(fw * 0.16))
+    x_hi = min(fw, int(fw * 0.82))
     if fh - y_start < 16 or x_hi - x_lo < 80:
         return None
 
@@ -135,18 +136,24 @@ def _detect_lol_dead_hud_anchor(
 
         row_p35 = np.percentile(gray[r_lo : r_hi + 1, bx1:bx2], 35, axis=1)
         dark_rel = int(np.argmin(row_p35))
-        if float(row_p35[dark_rel]) > 26.0:
+        dark_p35 = float(row_p35[dark_rel])
+        if dark_p35 > 22.0:
             continue
 
-        # Walk down to exact MP bar bottom (stops cleanly at the bronze bottom HUD border where p35 jumps >= 22!)
+        # Adaptive pitch-black interior threshold: stops cleanly at the dark-teal HUD panel above HP bar (p35~20..22)
+        # instead of walking up into the skill-pip row and missing the left bronze wall!
+        bar_bot_thr = min(18.0, dark_p35 + 11.0)
+        bar_top_thr = min(15.0, dark_p35 + 9.0)
+
+        # Walk down to exact MP bar bottom (stops cleanly at the bronze bottom HUD border!)
         y_mp_bot = r_lo + dark_rel
         max_bot = min(fh - 1, cy_i + int(round(10.0 * u_ref)))
-        while y_mp_bot + 1 <= max_bot and float(np.percentile(gray[y_mp_bot + 1, bx1:bx2], 35)) < 22.0:
+        while y_mp_bot + 1 <= max_bot and float(np.percentile(gray[y_mp_bot + 1, bx1:bx2], 35)) < bar_bot_thr:
             y_mp_bot += 1
-        # Walk up to exact HP bar top (stops cleanly at the bronze border directly above HP bar!)
+        # Walk up to exact HP bar top (stops cleanly at the dark-teal / bronze border directly above HP bar!)
         y_hp_top_meas = y_mp_bot
-        min_top = max(0, y_mp_bot - int(round(28.0 * u_ref)))
-        while y_hp_top_meas - 1 >= min_top and float(np.percentile(gray[y_hp_top_meas - 1, bx1:bx2], 35)) < 24.0:
+        min_top = max(0, y_mp_bot - int(round(26.0 * u_ref)))
+        while y_hp_top_meas - 1 >= min_top and float(np.percentile(gray[y_hp_top_meas - 1, bx1:bx2], 35)) < bar_top_thr:
             y_hp_top_meas -= 1
         if (y_mp_bot - y_hp_top_meas + 1) < max(7, int(round(8.0 * u_ref))):
             continue
@@ -195,8 +202,8 @@ def _detect_lol_dead_hud_anchor(
         x_left_local = -1
         for x in range(scan_start_x - 1, scan_min_x + 2, -1):
             i_ = x - scan_min_x
-            if (best_p_x - x) >= int(round(95.0 * u_ref)):
-                if col_df[i_] <= 0.35 and col_m[i_] >= 34.0 and col_s[i_] <= 26.0:
+            if (best_p_x - x) >= int(round(75.0 * u_ref)):
+                if col_df[i_] <= 0.42 and col_m[i_] >= 30.0 and col_s[i_] <= 28.0:
                     dark_off = -1
                     for k in range(1, bevel_max + 1):
                         if i_ + k + dark_win > len(col_df):
@@ -225,9 +232,11 @@ def _detect_lol_dead_hud_anchor(
             continue
 
         u_est = (best_p_x - x_left_local) / 237.0
-        if not (0.45 * u_ref <= u_est <= 1.35 * u_ref):
+        # Real LoL HUD at 100% scale never exceeds ~0.92 * u_ref (prevents swallowing dead portrait / stats panel!),
+        # while allowing down to 0.32 * u_ref for non-fullscreen browser players inside a full desktop capture!
+        if not (0.32 * u_ref <= u_est <= 1.02 * u_ref):
             continue
-        if x_left_local < max(int(fw * 0.14), int(round(75.0 * u_est))):
+        if x_left_local < max(int(fw * 0.08), int(round(68.0 * u_est))):
             continue
 
         # 4. Validate all geometric invariants (coin offset + dark HP/MP bar container via p40)
@@ -278,9 +287,9 @@ def detect_lol_bottom_hud_anchor(
     if u_ref < 0.35:
         return None
 
-    # Full-frame LoL bottom HP bar ALWAYS sits in the bottom 18% (y >= 0.82*fh); never let Winter Rift snow/bushes
-    # up at y=0.73*fh hijack the detector! Keep wider 0.72*fh only for thin cropped bottom-only strips.
-    y_start = max(0, int(fh * (0.82 if fh >= int(fw * 0.45) else 0.65)))
+    # Scan bottom 34% (y >= 0.66*fh) so non-fullscreen browser players above gift bar + taskbar also lock automatically!
+    # Strong y_pos_bonus + top-5 peak ranking guarantees fullscreen HUDs (0.88..0.96*fh) always win over map snow/bushes.
+    y_start = max(0, int(fh * (0.66 if fh >= int(fw * 0.45) else 0.55)))
     roi = frame_bgr[y_start:fh, :]
     if roi.shape[0] < 16:
         return None
@@ -344,7 +353,7 @@ def detect_lol_bottom_hud_anchor(
     for sc, y, r_mean in cand_scores:
         if all(abs(y - py) >= peak_sep for _, py, _ in top_peaks):
             top_peaks.append((sc, y, r_mean))
-            if len(top_peaks) >= 3:
+            if len(top_peaks) >= 5:
                 break
 
     for _, best_y, cand_r_mean in top_peaks:
