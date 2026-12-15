@@ -1,0 +1,254 @@
+name: Build & Publish Release (Windows + Android)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  sync-game-data:
+    name: Sync 7-Game Official Data & Prepare Release
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag & version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Building release tag=${TAG} (version=${VER})"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight sync dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install opencv-python-headless numpy httpx requests Pillow
+
+      - name: Sync all 7 games official data, icons, indices & Android bundle
+        run: |
+          python scripts/sync_all_games_ci.py --build-android-bundle
+
+      - name: Archive synced data/ for Windows job
+        run: |
+          tar -cf game_data.tar data
+          ls -lh game_data.tar android_app/app/src/main/assets/data_bundle.zip
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "观赛百科助手 ${TAG}（Windows 安装版 / 便携版 / Android 安卓版）" \
+              --notes "由 GitHub Actions 自动构建发布，已内置 7 款热门游戏最新官方中文图鉴与识别引擎。"
+          fi
+
+      - name: Upload synced data artifact (for Windows build)
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-data-tar
+          path: game_data.tar
+          retention-days: 1
+
+      - name: Upload Android data_bundle.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-data-bundle
+          path: android_app/app/src/main/assets/data_bundle.zip
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows Installer (.exe) & Portable (.zip)
+    needs: sync-game-data
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Windows dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download synced 7-game data
+        uses: actions/download-artifact@v4
+        with:
+          name: game-data-tar
+          path: .
+
+      - name: Extract data/
+        shell: pwsh
+        run: |
+          tar -xf game_data.tar
+          Get-ChildItem data | Select-Object Name
+
+      - name: Build standalone EXE via PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm "观赛百科助手.spec"
+          Get-Item "dist\观赛百科助手.exe" | Select-Object Name, Length
+
+      - name: Stage clean portable folder & build Portable ZIP
+        shell: pwsh
+        env:
+          TAG: ${{ needs.sync-game-data.outputs.release_tag }}
+        run: |
+          $stage = "build\release_stage\观赛百科助手"
+          New-Item -ItemType Directory -Force -Path $stage, "release" | Out-Null
+          Copy-Item -Force "dist\观赛百科助手.exe" "$stage\观赛百科助手.exe"
+          Copy-Item -Force "packaging\使用说明.txt" "$stage\使用说明.txt"
+          Copy-Item -Recurse -Force "data" "$stage\data"
+          python -c "
+          import os, zipfile
+          tag = os.environ['TAG']
+          src_root = os.path.abspath(r'build\release_stage')
+          out_zip = os.path.abspath(f'release/观赛百科助手_{tag}_绿色便携版.zip')
+          with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for root, dirs, files in os.walk(src_root):
+                  dirs.sort(); files.sort()
+                  for fn in files:
+                      fp = os.path.join(root, fn)
+                      zf.write(fp, os.path.relpath(fp, src_root))
+          with zipfile.ZipFile(out_zip, 'r') as zf:
+              assert zf.testzip() is None, 'ZIP CRC check failed!'
+          print(f'PORTABLE ZIP OK: {out_zip} ({os.path.getsize(out_zip)/1048576:.1f} MB)')
+          "
+
+      - name: Build Windows Setup Installer (.exe) via Inno Setup 6
+        shell: pwsh
+        env:
+          TAG: ${{ needs.sync-game-data.outputs.release_tag }}
+          VER: ${{ needs.sync-game-data.outputs.app_version }}
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$env:VER" "/DOutputBaseName=观赛百科助手_$($env:TAG)_安装版" "packaging\setup_installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem release | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload Windows Installer & Portable ZIP to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.sync-game-data.outputs.release_tag }}
+        run: |
+          gh release upload "$env:TAG" `
+            "release\观赛百科助手_$($env:TAG)_安装版.exe" `
+            "release\观赛百科助手_$($env:TAG)_绿色便携版.zip" `
+            --repo "${{ github.repository }}" --clobber
+
+  build-android:
+    name: Build Android Release APK (.apk)
+    needs: sync-game-data
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Set up Python 3.10 (for Chaquopy)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 36 & Build Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Download Android data_bundle.zip
+        uses: actions/download-artifact@v4
+        with:
+          name: android-data-bundle
+          path: android_app/app/src/main/assets
+
+      - name: Sync latest pure-Python engine sources into android_app
+        run: |
+          python3 -c "
+          import shutil
+          from pathlib import Path
+          root = Path('.')
+          dst_root = root / 'android_app/app/src/main/python/src'
+          if dst_root.exists():
+              shutil.rmtree(dst_root)
+          dst_root.mkdir(parents=True, exist_ok=True)
+          skip = {'controller.py', 'mouse_monitor.py'}
+          n = 0
+          for p in (root / 'src').rglob('*.py'):
+              rel = p.relative_to(root / 'src')
+              if rel.parts[0] == 'ui' or '__pycache__' in rel.parts or rel.name in skip:
+                  continue
+              d = dst_root / rel
+              d.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(p, d)
+              n += 1
+          print(f'Synced {n} Python source files into {dst_root}')
+          "
+
+      - name: Assemble Android Release APK
+        working-directory: android_app
+        env:
+          CHAQUOPY_BUILD_PYTHON: /opt/hostedtoolcache/Python/3.10.19/x64/bin/python3
+        run: |
+          export CHAQUOPY_BUILD_PYTHON="$(which python3)"
+          echo "Using CHAQUOPY_BUILD_PYTHON=$CHAQUOPY_BUILD_PYTHON"
+          gradle assembleRelease --no-daemon
+          mkdir -p ../release
+          cp app/build/outputs/apk/release/app-release.apk "../release/观赛百科助手_${{ needs.sync-game-data.outputs.release_tag }}_安卓版.apk"
+          ls -lh "../release/观赛百科助手_${{ needs.sync-game-data.outputs.release_tag }}_安卓版.apk"
+
+      - name: Upload Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.sync-game-data.outputs.release_tag }}
+        run: |
+          gh release upload "$TAG" \
+            "release/观赛百科助手_${TAG}_安卓版.apk" \
+            --repo "${{ github.repository }}" --clobber

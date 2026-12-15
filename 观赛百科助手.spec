@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('C:/Users/Administrator/Desktop/视频插件/assets', 'assets')]
+datas = [('assets', 'assets')]
 binaries = []
 hiddenimports = ['winrt._winrt', 'winrt.runtime', 'winrt.system', 'winrt.windows.media.ocr', 'winrt.windows.globalization', 'winrt.windows.graphics.imaging', 'winrt.windows.storage.streams', 'winrt.windows.foundation', 'winrt.windows.foundation.collections']
 tmp_ret = collect_all('winrt')
@@ -9,7 +9,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
-    ['C:/Users/Administrator/Desktop/视频插件/main.py'],
+    ['main.py'],
     pathex=[],
     binaries=binaries,
     datas=datas,
@@ -30,7 +30,7 @@ exe = EXE(
     a.datas,
     [],
     name='观赛百科助手',
-    icon='C:/Users/Administrator/Desktop/视频插件/assets/app_icon.ico',
+    icon='assets/app_icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

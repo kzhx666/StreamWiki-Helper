@@ -54,7 +54,17 @@ android {
 chaquopy {
     defaultConfig {
         version = "3.10"
-        buildPython("C:/Users/Administrator/Desktop/视频插件/.venv/Scripts/python.exe")
+        val ciPy = System.getenv("CHAQUOPY_BUILD_PYTHON")
+        if (!ciPy.isNullOrBlank()) {
+            buildPython(ciPy)
+        } else {
+            val localWinPy = file("../../.venv/Scripts/python.exe")
+            if (localWinPy.exists()) {
+                buildPython(localWinPy.absolutePath)
+            } else {
+                buildPython("python3")
+            }
+        }
         pip {
             install("numpy==1.26.2")
             install("opencv-python-headless==4.5.1.48")

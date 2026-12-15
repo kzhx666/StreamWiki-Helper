@@ -1,5 +1,10 @@
 #define MyAppName "观赛百科助手"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
+#ifndef OutputBaseName
+  #define OutputBaseName "观赛百科助手_v1.0_安装版"
+#endif
 #define MyAppPublisher "观赛百科助手"
 #define MyAppExeName "观赛百科助手.exe"
 
@@ -16,7 +21,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\release
-OutputBaseFilename=观赛百科助手_v1.0_安装版
+OutputBaseFilename={#OutputBaseName}
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/normal
