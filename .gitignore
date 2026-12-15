@@ -1,0 +1,45 @@
+# Python / Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build & Release outputs (published via GitHub Releases)
+build/
+dist/
+release/
+*.exe
+*.apk
+*.zip
+*.7z
+*.mp4
+
+# Local synced game data & vector indices (downloaded automatically or bundled in Releases)
+data/
+*.npz
+
+# Promo raw captures, scripts & video renders
+promo/
+scripts/promo_*.py
+
+# Android / Gradle build & local secrets
+android_app/.gradle/
+android_app/.kotlin/
+android_app/build/
+android_app/app/build/
+android_app/local.properties
+android_app/app/src/main/assets/data_bundle.zip
+*.jks
+*.keystore
+*.p12
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
