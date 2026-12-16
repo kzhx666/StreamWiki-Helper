@@ -470,12 +470,16 @@ def get_bottom_portrait_rect(
     viewport: Rect,
     hud_anchor: Optional[BottomHudAnchor] = None,
 ) -> Rect:
-    """Bottom-left 3D/2D hero bust portrait region (automatically shifts left on 5/6-skill HUDs!)."""
+    """Bottom-left 3D/2D hero bust portrait region (automatically shifts left on 5/6-skill HUDs!).
+
+    Note: A Barrier/Shield bar above the HP bar only lifts Talent/Innate/Skills/Aghs — the hero
+    portrait and nameplate remain at fixed vertical height relative to y_hp_top!
+    """
     if hud_anchor is not None:
         u = hud_anchor.u
         return Rect(
             hud_anchor.x_left - int(round(98.0 * u)),
-            hud_anchor.y_hp_top - int(round(38.0 * u)) - hud_anchor.shield_dy,
+            hud_anchor.y_hp_top - int(round(38.0 * u)),
             max(20, int(round(82.0 * u))),
             max(20, int(round(63.0 * u))),
         )
@@ -497,7 +501,7 @@ def get_hero_nameplate_rect(
         u = hud_anchor.u
         return Rect(
             hud_anchor.x_left - int(round(94.0 * u)),
-            hud_anchor.y_hp_top - int(round(54.0 * u)) - hud_anchor.shield_dy,
+            hud_anchor.y_hp_top - int(round(54.0 * u)),
             max(28, int(round(84.0 * u))),
             max(12, int(round(17.0 * u))),
         )

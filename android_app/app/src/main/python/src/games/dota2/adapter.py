@@ -45,6 +45,28 @@ from src.games.dota2.hud_layout import (
 )
 
 
+# Sub-abilities / stance replacements / souvenir pool items that REPLACE an existing slot
+# rather than occupying a dedicated extra slot on the base Dota 2 HUD.
+_REPLACEMENT_OR_SUB_ABILITIES: set[str] = {
+    "tiny_toss_tree",
+    "largo_song_fight_song",
+    "largo_song_double_time",
+    "largo_song_good_vibrations",
+    "kez_falcon_rush",
+    "kez_talon_toss",
+    "kez_shodo_sai",
+    "kez_ravens_veil",
+    "ringmaster_funhouse_mirror",
+    "ringmaster_strongman_tonic",
+    "ringmaster_whoopee_cushion",
+    "ringmaster_summon_unicycle",
+    "bex_engorge",
+}
+
+# Heroes whose HUD is strictly fixed at 6 slots from level 1 (never 4 slots)
+_FIXED_SIX_SLOT_HEROES: set[int] = {11, 69, 74, 91}  # Shadow Fiend, Doom, Invoker, Io
+
+
 def _select_bar_abilities(hero: HeroInfo) -> tuple[Optional[AbilityInfo], list[AbilityInfo]]:
     """Split hero's abilities into (innate_ability, base_bar_abilities[4..6])."""
     innate: Optional[AbilityInfo] = None
@@ -55,7 +77,7 @@ def _select_bar_abilities(hero: HeroInfo) -> tuple[Optional[AbilityInfo], list[A
         if ab.is_innate and innate is None:
             innate = ab
             continue
-        if ab.is_granted_by_scepter or ab.is_granted_by_shard:
+        if ab.is_granted_by_scepter or ab.is_granted_by_shard or ab.internal_name in _REPLACEMENT_OR_SUB_ABILITIES:
             extra.append(ab)
             continue
         bar.append(ab)
@@ -71,7 +93,9 @@ def _get_candidate_bar_layouts(hero: HeroInfo) -> tuple[Optional[AbilityInfo], l
     """Return (innate, [base_bar, base+shard_bar, base+scepter_bar, ...]) in exact Valve HUD order.
 
     Crucial for Dota 2 heroes that gain a 5th/6th ability slot mid-game from Aghanim's Shard
-    or Scepter (e.g. Bristleback Hairball [Q,W,E,D,R], Windranger Gale Force, Lina Flame Cloak, etc.).
+    or Scepter (e.g. Bristleback Hairball [Q,W,E,D,R], Tiny Tree Volley [Q,W,E,D,R]), as well as
+    heroes with replacement/stance sub-abilities (Tiny Toss Tree, Kez Sai, Largo Songs, Ringmaster Souvenirs)
+    so we NEVER draw a phantom 5th/6th box on a 4-slot HUD!
     """
     innate: Optional[AbilityInfo] = None
     non_innate: list[AbilityInfo] = []
@@ -81,8 +105,9 @@ def _get_candidate_bar_layouts(hero: HeroInfo) -> tuple[Optional[AbilityInfo], l
             continue
         non_innate.append(ab)
 
+    non_sub = [ab for ab in non_innate if ab.internal_name not in _REPLACEMENT_OR_SUB_ABILITIES]
     base: list[AbilityInfo] = [
-        ab for ab in non_innate if not (ab.is_granted_by_scepter or ab.is_granted_by_shard)
+        ab for ab in non_sub if not (ab.is_granted_by_scepter or ab.is_granted_by_shard)
     ]
     if len(base) < 4:
         for ab in non_innate:
@@ -193,18 +218,72 @@ def _get_candidate_bar_layouts(hero: HeroInfo) -> tuple[Optional[AbilityInfo], l
         ]
         return innate, [rub_5, rub_6]
 
+    # Special case 4: Kez (Katana vs Sai stance on 4-slot or 5-slot HUD with Switch Discipline in D)
+    if {"kez_echo_slash", "kez_grappling_claw", "kez_kazurai_katana", "kez_raptor_dance", "kez_falcon_rush"}.issubset(
+        by_name.keys()
+    ):
+        kat4 = [
+            by_name["kez_echo_slash"],
+            by_name["kez_grappling_claw"],
+            by_name["kez_kazurai_katana"],
+            by_name["kez_raptor_dance"],
+        ]
+        sai4 = [
+            by_name["kez_falcon_rush"],
+            by_name.get("kez_talon_toss", kat4[1]),
+            by_name.get("kez_shodo_sai", kat4[2]),
+            by_name.get("kez_ravens_veil", kat4[3]),
+        ]
+        _add(kat4)
+        _add(sai4)
+        if innate is not None:
+            _add(kat4[:3] + [innate, kat4[3]])
+            _add(sai4[:3] + [innate, sai4[3]])
+        return innate, variants
+
+    # Special case 5: Ringmaster (4-slot without souvenir, 5-slot with Souvenir in D, 6-slot with Shard Spotlight)
+    if {"ringmaster_tame_the_beasts", "ringmaster_the_box", "ringmaster_impalement", "ringmaster_wheel"}.issubset(
+        by_name.keys()
+    ):
+        rm4 = [
+            by_name["ringmaster_tame_the_beasts"],
+            by_name["ringmaster_the_box"],
+            by_name["ringmaster_impalement"],
+            by_name["ringmaster_wheel"],
+        ]
+        souv = next(
+            (by_name[k] for k in ("ringmaster_funhouse_mirror", "ringmaster_strongman_tonic", "ringmaster_whoopee_cushion", "ringmaster_summon_unicycle") if k in by_name),
+            None,
+        )
+        spot = by_name.get("ringmaster_spotlight")
+        _add(rm4)
+        if souv is not None:
+            _add(rm4[:3] + [souv, rm4[3]])
+        if spot is not None:
+            _add(rm4[:3] + [spot, rm4[3]])
+        if souv is not None and spot is not None:
+            _add(rm4[:3] + [spot, souv, rm4[3]])
+        return innate, variants
+
     _add(base)
-    has_shard = any(ab.is_granted_by_shard for ab in non_innate)
-    has_scepter = any(ab.is_granted_by_scepter for ab in non_innate)
+    has_shard = any(ab.is_granted_by_shard for ab in non_sub)
+    has_scepter = any(ab.is_granted_by_scepter for ab in non_sub)
     if has_shard:
-        _add([ab for ab in non_innate if not ab.is_granted_by_scepter])
+        _add([ab for ab in non_sub if not ab.is_granted_by_scepter])
     if has_scepter:
-        _add([ab for ab in non_innate if not ab.is_granted_by_shard])
+        _add([ab for ab in non_sub if not ab.is_granted_by_shard])
     if has_shard and has_scepter:
-        _add(non_innate)
+        _add(non_sub)
+    # Optional sub-ability variant (e.g. Bex Engorge on 5-slot HUD)
+    if "bex_engorge" in by_name and len(base) == 4:
+        _add(base[:3] + [by_name["bex_engorge"], base[3]])
     # Some 7.36+ 6-slot heroes (e.g. Monkey King Mischief) ALSO display their innate inside the 6-slot bar
     if innate is not None and len(base) == 5:
         _add(base[:4] + [innate, base[4]])
+    # Universal 4-slot safety layout for heroes with conditional/facet 5th skills (e.g. Jakiro, Troll, KotL):
+    # if the live HUD physically has 4 slots (inferred_slots == 4), NEVER force 5 misaligned boxes!
+    if len(base) >= 5 and hero.id not in _FIXED_SIX_SLOT_HEROES:
+        _add(base[:3] + [base[-1]])
 
     return innate, variants
 
@@ -333,6 +412,8 @@ class Dota2Adapter(GameAdapter):
         self._hero_tpl_ref_id: int = 0
         self._hero_tpl_face: Optional[np.ndarray] = None
         self._hero_tpl_gray: Optional[np.ndarray] = None
+        self._ab_tpl_ref_id: int = 0
+        self._ab_tpl_gray: Optional[np.ndarray] = None
         self._item_cd_bank: Optional[MaskedCooldownBank] = None
         self._backpack_bank: Optional[tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
         self._last_item_by_slot: dict[str, str] = {}
@@ -611,6 +692,25 @@ class Dota2Adapter(GameAdapter):
             self._hero_tpl_face = t_face
             self._hero_tpl_gray = t_gray
         return mat, self._hero_tpl_face, self._hero_tpl_gray
+
+    def _ensure_ability_gray_matrix(self) -> Optional[np.ndarray]:
+        """Lazily cache normalized (N, 576) luminance view of ability_index for OOM-blue / CD / dark skills."""
+        mat = self.store.ability_index.matrix
+        if mat is None or mat.ndim != 2 or mat.shape[1] != 1728:
+            return None
+        ref_id = id(mat)
+        if ref_id != self._ab_tpl_ref_id or self._ab_tpl_gray is None:
+            t_ab = mat.reshape(mat.shape[0], 24, 24, 3)
+            tg = (
+                0.114 * t_ab[:, :, :, 0]
+                + 0.587 * t_ab[:, :, :, 1]
+                + 0.299 * t_ab[:, :, :, 2]
+            ).reshape(mat.shape[0], -1).astype(np.float32)
+            tg = tg - tg.mean(axis=1, keepdims=True)
+            tg = tg / (np.linalg.norm(tg, axis=1, keepdims=True) + 1e-6)
+            self._ab_tpl_ref_id = ref_id
+            self._ab_tpl_gray = tg
+        return self._ab_tpl_gray
 
     def _search_hero_face_robust(
         self,
@@ -1537,7 +1637,8 @@ class Dota2Adapter(GameAdapter):
                     game_y0=prev_a.game_y0,
                     game_w=prev_a.game_w,
                     game_h=prev_a.game_h,
-                    shield_dy=prev_a.shield_dy,
+                    # Always follow live barrier/shield transitions immediately (never freeze Void Spirit's shield_dy onto Tiny!)
+                    shield_dy=hud_anchor.shield_dy,
                     tb_y_top=prev_a.tb_y_top if prev_a.tb_y_top is not None else hud_anchor.tb_y_top,
                 )
             else:
@@ -1596,14 +1697,14 @@ class Dota2Adapter(GameAdapter):
                 self._last_vp = None
             return AnchorSnapshot(viewport=viewport, timestamp=now, source="not_target_game")
 
-        # Manual hero lock override (auto-expands to 5/6-skill Shard/Scepter layout when HP bar widens!)
+        # Manual hero lock override (strictly matches physical HP-bar slot count 4/5/6!)
         if locked_hero_id and locked_hero_id in self.store.heroes:
             hero = self.store.heroes[locked_hero_id]
             if hud_anchor is not None:
                 self._last_hud_anchor = hud_anchor
                 self._last_vp = viewport
             innate, bar_abs = _pick_layout_for_hero(hero, target_slots=inferred_slots)
-            n_draw = max(len(bar_abs), inferred_slots) if inferred_slots is not None else len(bar_abs)
+            n_draw = inferred_slots if inferred_slots is not None else len(bar_abs)
             slot_rects = build_ability_slot_rects(viewport, n_draw, hud_anchor=hud_anchor)
             ab_slots = self._pair_hero_slots(
                 hero,
@@ -1665,14 +1766,14 @@ class Dota2Adapter(GameAdapter):
                     if m is not None:
                         ocr_hero_id, ocr_conf = m
 
-        # If OCR matched with high confidence, lock directly with HP-bar-matched 4/5/6-skill layout!
+        # If OCR matched with high confidence, lock directly with exact physical 4/5/6-skill layout!
         if ocr_hero_id is not None and ocr_conf >= 0.68 and ocr_hero_id in self.store.heroes:
             hero = self.store.heroes[ocr_hero_id]
             if hud_anchor is not None:
                 self._last_hud_anchor = hud_anchor
                 self._last_vp = viewport
             innate, bar_abs = _pick_layout_for_hero(hero, target_slots=inferred_slots)
-            n_draw = max(len(bar_abs), inferred_slots) if inferred_slots is not None else len(bar_abs)
+            n_draw = inferred_slots if inferred_slots is not None else len(bar_abs)
             slot_rects = build_ability_slot_rects(viewport, n_draw, hud_anchor=hud_anchor)
             ab_slots = self._pair_hero_slots(
                 hero,
@@ -1727,6 +1828,7 @@ class Dota2Adapter(GameAdapter):
         ab_bonus_by_hero: dict[int, float] = {}
         best_layout_by_hero: dict[int, tuple[Optional[AbilityInfo], list[AbilityInfo]]] = {}
         ab_mat = self.store.ability_index.matrix
+        ab_gray_mat = self._ensure_ability_gray_matrix()
         if ab_mat is not None and len(ab_rows_by_key) > 0:
             slot_vecs_by_n: dict[int, list[Optional[np.ndarray]]] = {}
             for n_slots in (4, 5, 6):
@@ -1736,7 +1838,17 @@ class Dota2Adapter(GameAdapter):
                     patch = self._crop_local(frame_bgr, viewport, rect)
                     if patch is not None:
                         qvec = compute_ability_zncc_descriptor(patch)
-                        vecs.append(ab_mat @ qvec)
+                        sc_v = ab_mat @ qvec
+                        # Luminance-assisted boost for OOM-blue, desaturated cooldown, or dark unlearned skills
+                        if ab_gray_mat is not None and float(sc_v.max()) < 0.68:
+                            r32 = cv2.resize(patch, (32, 32), interpolation=cv2.INTER_AREA)
+                            inner = r32[4:28, 4:28].astype(np.float32)
+                            qg = (0.114 * inner[:, :, 0] + 0.587 * inner[:, :, 1] + 0.299 * inner[:, :, 2]).reshape(-1)
+                            qgn = float(np.linalg.norm(qg - float(qg.mean())))
+                            if qgn > 1e-4:
+                                qg = (qg - float(qg.mean())) / qgn
+                                sc_v = np.maximum(sc_v, (ab_gray_mat @ qg) * 0.90)
+                        vecs.append(sc_v)
                     else:
                         vecs.append(None)
                 slot_vecs_by_n[n_slots] = vecs
@@ -1859,7 +1971,9 @@ class Dota2Adapter(GameAdapter):
             innate, bar_abs = best_layout_by_hero.get(
                 best_hero.id, _pick_layout_for_hero(best_hero, target_slots=inferred_slots)
             )
-            n_draw = max(len(bar_abs), inferred_slots) if inferred_slots is not None else len(bar_abs)
+            if inferred_slots is not None and len(bar_abs) != inferred_slots:
+                innate, bar_abs = _pick_layout_for_hero(best_hero, target_slots=inferred_slots)
+            n_draw = inferred_slots if inferred_slots is not None else len(bar_abs)
             slot_rects = build_ability_slot_rects(viewport, n_draw, hud_anchor=hud_anchor)
             conf = min(0.99, best_score)
             ability_slots = self._pair_hero_slots(
@@ -2132,6 +2246,44 @@ class Dota2Adapter(GameAdapter):
                         if new_assign[s_idx] is None and leftover:
                             new_assign[s_idx] = leftover.pop(0)
                     assigned_abs = new_assign
+
+        # Dynamic replacement-skill check for heroes with stance/sub-abilities (e.g. Tiny E 抓树<->扔树,
+        # Kez Katana<->Sai, Jakiro Liquid Fire/Ice, Troll Ranged/Melee Axes, Ringmaster Souvenirs):
+        if (
+            frame_bgr is not None
+            and not (is_doom or is_rubick or is_invoker)
+            and self.store.ability_index.size > 0
+            and len(hero.abilities) > len(slot_rects) + (1 if innate is not None else 0)
+        ):
+            hero_ab_map = {f"{hero.id}:{ab.internal_name}": ab for ab in hero.abilities if not ab.is_innate}
+            if len(hero_ab_map) > len(slot_rects):
+                allowed_k = set(hero_ab_map.keys())
+                for s_idx, (_, rect) in enumerate(slot_rects):
+                    cur_ab = assigned_abs[s_idx]
+                    patch = self._crop_local(frame_bgr, viewport, rect)
+                    if patch is None:
+                        continue
+                    hits = self.store.ability_index.search(
+                        compute_ability_zncc_descriptor(patch), top_k=3, allowed_keys=allowed_k
+                    )
+                    if not hits:
+                        continue
+                    best_k, best_sc = hits[0]
+                    cur_k = f"{hero.id}:{cur_ab.internal_name}" if cur_ab is not None else ""
+                    cur_sc = next((sc for k, sc in hits if k == cur_k), 0.0)
+                    cand_ab = hero_ab_map.get(best_k)
+                    if (
+                        cand_ab is not None
+                        and best_k != cur_k
+                        and best_sc >= 0.58
+                        and best_sc >= cur_sc + 0.16
+                        and all(
+                            a is None or a.internal_name != cand_ab.internal_name
+                            for j, a in enumerate(assigned_abs)
+                            if j != s_idx
+                        )
+                    ):
+                        assigned_abs[s_idx] = cand_ab
 
         for (lbl, rect), ab in zip(slot_rects, assigned_abs):
             if ab is None:

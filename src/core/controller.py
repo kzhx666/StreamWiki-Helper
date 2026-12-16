@@ -1492,20 +1492,27 @@ class HybridController(QObject):
                                     snap.topbar_slots = stabilized_tb
                                     snap.detected_match_hero_ids = [s.hero.id for s in stabilized_tb if s.hero]
 
-                    # 2. Hero switch anti-flicker debounce (instant 1-frame switch on high confidence!)
-                    confirm_n = max(1, int(self.config.hero_switch_confirm_count))
+                    # 2. Hero switch anti-flicker debounce (instant 250ms 1-frame switch on OCR / solid match!)
+                    confirm_n = min(2, max(1, int(self.config.hero_switch_confirm_count)))
                     is_lol_pro_snap = self.adapter.game_id == "lol" and ("职业赛事" in (snap.source or ""))
-                    if snap.active_hero is not None and snap.active_hero_confidence >= (
-                        0.72 if self.adapter.game_id == "valorant" else (0.70 if is_lol_pro_snap else (0.78 if self.adapter.game_id == "lol" else 0.84))
-                    ):
-                        confirm_n = min(confirm_n, 2)
+                    stabilized_pool = set(snap.detected_match_hero_ids)
+                    if snap.active_hero is not None:
+                        in_match_dota = (
+                            self.adapter.game_id == "dota2"
+                            and len(stabilized_pool) >= 3
+                            and snap.active_hero.id in stabilized_pool
+                        )
                         if (
                             (is_lol_pro_snap and snap.active_hero_confidence >= 0.70)
-                            or (self.adapter.game_id == "lol" and snap.active_hero_confidence >= 0.86)
+                            or (self.adapter.game_id == "lol" and snap.active_hero_confidence >= 0.82)
                             or (self.adapter.game_id == "valorant" and snap.active_hero_confidence >= 0.72)
                             or (
                                 self.adapter.game_id == "dota2"
-                                and (snap.active_hero_confidence >= 0.90 or "铭牌OCR" in snap.source)
+                                and (
+                                    "铭牌OCR" in snap.source
+                                    or snap.active_hero_confidence >= 0.78
+                                    or (in_match_dota and snap.active_hero_confidence >= 0.62)
+                                )
                             )
                         ):
                             confirm_n = 1
@@ -1514,17 +1521,8 @@ class HybridController(QObject):
                         self._pending_hero_id = None
                         self._pending_hero_streak = 0
                     elif prev.active_hero is not None and same_vp:
-                        # Guardrail: refuse switching to an off-match hero in Dota 2 unless very high confidence
-                        stabilized_pool = set(snap.detected_match_hero_ids)
-                        off_match_noise = (
-                            self.adapter.game_id == "dota2"
-                            and snap.active_hero is not None
-                            and len(stabilized_pool) >= 5
-                            and snap.active_hero.id not in stabilized_pool
-                            and snap.active_hero_confidence < 0.78
-                        )
-                        if snap.active_hero is None or off_match_noise:
-                            if (time.monotonic() - prev.timestamp) < 12.0 or off_match_noise:
+                        if snap.active_hero is None:
+                            if (time.monotonic() - prev.timestamp) < 5.0:
                                 snap.active_hero = prev.active_hero
                                 snap.active_hero_confidence = prev.active_hero_confidence
                                 snap.ability_slots = prev.ability_slots
@@ -1556,6 +1554,9 @@ class HybridController(QObject):
                                 self._pending_hero_id = None
                                 self._pending_hero_streak = 0
                                 snap.source = _strip_debounce_tag(snap.source)
+                                # Flush cached items immediately on confirmed hero switch
+                                if hasattr(self.adapter, "_slot_cache"):
+                                    self.adapter._slot_cache.invalidate_prefix("item:")
 
                     self._freeze_stable_slot_rects(snap)
                     self._snapshot = snap
@@ -1603,12 +1604,12 @@ class HybridController(QObject):
             self._locked_rect_ab_cnt = -1
 
         # In DOTA 2, switching between 4-skill, 5-skill, and 6-skill heroes shifts Q/W/E/R horizontally
-        # (while inventory items & topbar portraits stay fixed!) -> unlock only ability keys on count change.
+        # (while inventory items & topbar portraits stay fixed!) -> unlock ability/talent/aghs keys on count change.
         if gid == "dota2":
             ab_cnt = len(snap.ability_slots)
             if self._locked_rect_ab_cnt >= 0 and ab_cnt != self._locked_rect_ab_cnt:
                 for k in list(self._locked_slot_rects.keys()):
-                    if k[0] in ("ability", "talent", "aghanims"):
+                    if k[0] in ("ability", "talents", "aghanims"):
                         del self._locked_slot_rects[k]
             self._locked_rect_ab_cnt = ab_cnt
 
@@ -1620,12 +1621,15 @@ class HybridController(QObject):
                 key = (s.kind, s.label)
                 lk = self._locked_slot_rects.get(key)
                 r = s.rect
+                # In DOTA 2, keep tight 6px lock on ability/talents/aghanims so genuine 6.5u barrier/shield shifts
+                # snap immediately while ±1..5px micro-jitter stays 0px locked!
+                slot_tol = 6 if (gid == "dota2" and s.kind in ("ability", "talents", "aghanims")) else tol
                 if (
                     lk is not None
-                    and abs(r.x - lk.x) <= tol
-                    and abs(r.y - lk.y) <= tol
-                    and abs(r.w - lk.w) <= tol
-                    and abs(r.h - lk.h) <= tol
+                    and abs(r.x - lk.x) <= slot_tol
+                    and abs(r.y - lk.y) <= slot_tol
+                    and abs(r.w - lk.w) <= slot_tol
+                    and abs(r.h - lk.h) <= slot_tol
                 ):
                     if r != lk:
                         out.append(

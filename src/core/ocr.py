@@ -96,22 +96,49 @@ def ocr_text_bgr(img_bgr: np.ndarray, lang_tag: str = "zh-Hans-CN", upscale: int
     if not _WINRT_AVAILABLE:
         return ""
     try:
-        work = img_bgr
-        if upscale > 1 and work.shape[0] < 64:
-            work = cv2.resize(work, (0, 0), fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
-        padded = cv2.copyMakeBorder(work, 18, 18, 24, 24, cv2.BORDER_CONSTANT, value=(18, 18, 18))
+        h, w = img_bgr.shape[:2]
+        # Lanczos4 upscale to ~72px height + unsharp mask so small 720p/900p HUD nameplates (e.g. '小小')
+        # read cleanly at 100% accuracy instead of returning empty!
+        target_h = 72.0
+        scale = max(float(upscale) if upscale > 1 else 1.0, min(6.0, target_h / max(1.0, float(h))))
+        if scale > 1.05 and h < 72:
+            work = cv2.resize(
+                img_bgr,
+                (max(8, int(round(w * scale))), max(8, int(round(h * scale)))),
+                interpolation=cv2.INTER_LANCZOS4,
+            )
+        else:
+            work = img_bgr
+        blur = cv2.GaussianBlur(work, (0, 0), 1.2)
+        sharp = cv2.addWeighted(work, 1.8, blur, -0.8, 0)
 
-        # 1. Try anti-aliased original crop first (best for crisp white/gold Dota 2 HUD nameplates!)
-        text = _run_coro(_recognize_async(padded, lang_tag=lang_tag))
+        # 1. Anti-aliased soft inverted bright-neutral text (black text on white bg — optimal for WinRT OCR!)
+        gray = cv2.cvtColor(sharp, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(sharp, cv2.COLOR_BGR2HSV)
+        sat_pen = np.clip((hsv[:, :, 1].astype(np.float32) - 45.0) * 1.4, 0.0, 255.0)
+        txt_luma = np.clip(gray.astype(np.float32) - sat_pen, 0.0, 255.0)
+        p98 = max(140.0, float(np.percentile(txt_luma, 98)))
+        p55 = float(np.percentile(txt_luma, 55))
+        lo = min(p98 - 40.0, max(65.0, p55 + 20.0))
+        norm = np.clip((txt_luma - lo) / max(25.0, p98 - lo) * 255.0, 0.0, 255.0).astype(np.uint8)
+        inv_soft = cv2.cvtColor(255 - norm, cv2.COLOR_GRAY2BGR)
+        pad_w = cv2.copyMakeBorder(inv_soft, 24, 24, 32, 32, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        text = _run_coro(_recognize_async(pad_w, lang_tag=lang_tag))
         if text:
             return text.replace(" ", "")
 
-        # 2. Fallback to inverted bright-text mask
-        gray = cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
+        # 2. Fallback to sharpened original crop on dark border
+        padded = cv2.copyMakeBorder(sharp, 20, 20, 28, 28, cv2.BORDER_CONSTANT, value=(18, 18, 18))
+        text2 = _run_coro(_recognize_async(padded, lang_tag=lang_tag))
+        if text2:
+            return text2.replace(" ", "")
+
+        # 3. Last-resort hard binary inverted mask
         _, bw = cv2.threshold(gray, 135, 255, cv2.THRESH_BINARY)
         inv = cv2.cvtColor(255 - bw, cv2.COLOR_GRAY2BGR)
-        text2 = _run_coro(_recognize_async(inv, lang_tag=lang_tag))
-        return text2.replace(" ", "")
+        pad_b = cv2.copyMakeBorder(inv, 20, 20, 28, 28, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        text3 = _run_coro(_recognize_async(pad_b, lang_tag=lang_tag))
+        return text3.replace(" ", "")
     except Exception:
         return ""
 

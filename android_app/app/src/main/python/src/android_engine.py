@@ -610,7 +610,7 @@ class MobileEngine:
             ab_cnt = len(snap.ability_slots)
             if self._locked_rect_ab_cnt >= 0 and ab_cnt != self._locked_rect_ab_cnt:
                 for k in list(self._locked_slot_rects.keys()):
-                    if k[0] in ("ability", "talent", "aghanims"):
+                    if k[0] in ("ability", "talents", "aghanims"):
                         del self._locked_slot_rects[k]
             self._locked_rect_ab_cnt = ab_cnt
         _tol = 9 if gid in ("dota2", "lol", "valorant", "dbd") else 6
@@ -620,12 +620,13 @@ class MobileEngine:
             k_sl = (sl.kind, sl.label)
             lk_r = self._locked_slot_rects.get(k_sl)
             r_cur = sl.rect
+            slot_tol = 6 if (gid == "dota2" and sl.kind in ("ability", "talents", "aghanims")) else _tol
             if (
                 lk_r is not None
-                and abs(r_cur.x - lk_r.x) <= _tol
-                and abs(r_cur.y - lk_r.y) <= _tol
-                and abs(r_cur.w - lk_r.w) <= _tol
-                and abs(r_cur.h - lk_r.h) <= _tol
+                and abs(r_cur.x - lk_r.x) <= slot_tol
+                and abs(r_cur.y - lk_r.y) <= slot_tol
+                and abs(r_cur.w - lk_r.w) <= slot_tol
+                and abs(r_cur.h - lk_r.h) <= slot_tol
             ):
                 if r_cur != lk_r:
                     sl = AnchoredSlot(
