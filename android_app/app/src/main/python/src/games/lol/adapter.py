@@ -1794,6 +1794,28 @@ class LoLAdapter(GameAdapter):
         # Step 0A: Check Pro Esports Broadcast Spectator HUD (LPL/LCK/MSI/Worlds 5v5 bottom scoreboard) FIRST!
         pro_anc = detect_lol_pro_spectator_anchor(frame_bgr, viewport)
         if pro_anc is not None:
+            # Firm anti-jitter lock for Pro Broadcast scoreboard on the same viewport & layout
+            prev_pa = self._last_pro_anchor
+            if (
+                prev_pa is not None
+                and self._last_pro_vp is not None
+                and self._same_viewport(self._last_pro_vp, viewport)
+                and pro_anc.item_cols == prev_pa.item_cols
+                and abs(pro_anc.game_x0 - prev_pa.game_x0) <= 8
+                and abs(pro_anc.game_y0 - prev_pa.game_y0) <= 8
+                and abs(pro_anc.row_hp_ys[0] - prev_pa.row_hp_ys[0]) <= 6
+            ):
+                pro_anc = LoLProSpectatorAnchor(
+                    game_x0=prev_pa.game_x0,
+                    game_y0=prev_pa.game_y0,
+                    game_w=prev_pa.game_w,
+                    game_h=prev_pa.game_h,
+                    row_hp_ys=prev_pa.row_hp_ys,
+                    row_pitch=prev_pa.row_pitch,
+                    has_focused_card=pro_anc.has_focused_card,
+                    item_cols=prev_pa.item_cols,
+                    item_y_off_frac=prev_pa.item_y_off_frac,
+                )
             pro_snap = self._anchor_pro_spectator(frame_bgr, viewport, pro_anc, now, fast_probe=fast_probe)
             if pro_snap.source != "not_target_game":
                 return pro_snap
@@ -1808,13 +1830,12 @@ class LoLAdapter(GameAdapter):
             and self._last_hud_anchor is not None
             and self._same_viewport(self._last_vp, viewport)
         ):
-            # Precision anti-jitter dead-band (<= 2px & <= 0.8% scale):
-            # NEVER lock a stale frame-1 scale error (previously +-6px / +-5%!) — adopt fresh exact anchor immediately!
+            # Firm anti-jitter position lock on same viewport (eliminates +-1..6px live HP shimmer bounce!)
             pa = self._last_hud_anchor
             if (
-                abs(hud_anchor.x_left - pa.x_left) <= 2
-                and abs(hud_anchor.y_hp_top - pa.y_hp_top) <= 2
-                and abs(hud_anchor.u - pa.u) <= 0.008
+                abs(hud_anchor.x_left - pa.x_left) <= 8
+                and abs(hud_anchor.y_hp_top - pa.y_hp_top) <= 6
+                and abs(hud_anchor.u - pa.u) <= 0.045
             ):
                 hud_anchor = pa
             else:

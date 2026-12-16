@@ -1504,27 +1504,27 @@ class Dota2Adapter(GameAdapter):
             and self._last_hud_anchor is not None
             and self._same_viewport(self._last_vp, viewport)
         ):
-            # Precision sub-pixel anti-jitter dead-band (<= 2px & <= 0.8% scale):
-            # NEVER freeze a stale/offset frame-1 scale (u) or TopBar Y — always adopt fresh exact HUD geometry!
+            # Firm anti-jitter position lock on same viewport + same skill-slot count (4/5/6):
+            # Eliminates ±1..6px micro-jitter caused by animated HP/MP shimmer & stream compression!
+            # Immediately unlocks & re-snaps on fullscreen/window resize or hero skill-count change (4<->5<->6).
             prev_a = self._last_hud_anchor
             tb_same = (
                 hud_anchor.tb_y_top == prev_a.tb_y_top
                 or (
                     hud_anchor.tb_y_top is not None
                     and prev_a.tb_y_top is not None
-                    and abs(hud_anchor.tb_y_top - prev_a.tb_y_top) <= 2
+                    and abs(hud_anchor.tb_y_top - prev_a.tb_y_top) <= 6
                 )
             )
             if (
                 hud_anchor.inferred_slots == prev_a.inferred_slots
-                and hud_anchor.shield_dy == prev_a.shield_dy
-                and abs(hud_anchor.u - prev_a.u) <= 0.008
-                and abs(hud_anchor.x_left - prev_a.x_left) <= 2
-                and abs(hud_anchor.x_right - prev_a.x_right) <= 2
-                and abs(hud_anchor.y_hp_top - prev_a.y_hp_top) <= 2
-                and abs(hud_anchor.game_x0 - prev_a.game_x0) <= 3
-                and abs(hud_anchor.game_y0 - prev_a.game_y0) <= 3
-                and abs(hud_anchor.game_w - prev_a.game_w) <= 4
+                and abs(hud_anchor.u - prev_a.u) <= 0.045
+                and abs(hud_anchor.x_left - prev_a.x_left) <= 8
+                and abs(hud_anchor.x_right - prev_a.x_right) <= 12
+                and abs(hud_anchor.y_hp_top - prev_a.y_hp_top) <= 6
+                and abs(hud_anchor.game_x0 - prev_a.game_x0) <= 8
+                and abs(hud_anchor.game_y0 - prev_a.game_y0) <= 8
+                and abs(hud_anchor.game_w - prev_a.game_w) <= 10
                 and tb_same
             ):
                 hud_anchor = BottomHudAnchor(
@@ -1532,16 +1532,16 @@ class Dota2Adapter(GameAdapter):
                     x_right=prev_a.x_right,
                     y_hp_top=prev_a.y_hp_top,
                     u=prev_a.u,
-                    inferred_slots=hud_anchor.inferred_slots,
+                    inferred_slots=prev_a.inferred_slots,
                     game_x0=prev_a.game_x0,
                     game_y0=prev_a.game_y0,
                     game_w=prev_a.game_w,
                     game_h=prev_a.game_h,
-                    shield_dy=hud_anchor.shield_dy,
+                    shield_dy=prev_a.shield_dy,
                     tb_y_top=prev_a.tb_y_top if prev_a.tb_y_top is not None else hud_anchor.tb_y_top,
                 )
             else:
-                # Fresh anchor shifted meaningfully -> flush stale slot fingerprints so icons re-verify cleanly!
+                # Genuine layout change (e.g. 4<->5<->6 skills or HUD resize) -> flush cache and adopt fresh anchor!
                 self._slot_cache.clear()
         inferred_slots: Optional[int] = hud_anchor.inferred_slots if hud_anchor is not None else None
 
@@ -1599,8 +1599,8 @@ class Dota2Adapter(GameAdapter):
         # Manual hero lock override (auto-expands to 5/6-skill Shard/Scepter layout when HP bar widens!)
         if locked_hero_id and locked_hero_id in self.store.heroes:
             hero = self.store.heroes[locked_hero_id]
-            if detected_hud_anchor is not None:
-                self._last_hud_anchor = detected_hud_anchor
+            if hud_anchor is not None:
+                self._last_hud_anchor = hud_anchor
                 self._last_vp = viewport
             innate, bar_abs = _pick_layout_for_hero(hero, target_slots=inferred_slots)
             n_draw = max(len(bar_abs), inferred_slots) if inferred_slots is not None else len(bar_abs)
@@ -1668,8 +1668,8 @@ class Dota2Adapter(GameAdapter):
         # If OCR matched with high confidence, lock directly with HP-bar-matched 4/5/6-skill layout!
         if ocr_hero_id is not None and ocr_conf >= 0.68 and ocr_hero_id in self.store.heroes:
             hero = self.store.heroes[ocr_hero_id]
-            if detected_hud_anchor is not None:
-                self._last_hud_anchor = detected_hud_anchor
+            if hud_anchor is not None:
+                self._last_hud_anchor = hud_anchor
                 self._last_vp = viewport
             innate, bar_abs = _pick_layout_for_hero(hero, target_slots=inferred_slots)
             n_draw = max(len(bar_abs), inferred_slots) if inferred_slots is not None else len(bar_abs)
@@ -1853,8 +1853,8 @@ class Dota2Adapter(GameAdapter):
 
         ability_slots: list[AnchoredSlot] = []
         if best_hero is not None and best_score >= 0.44:
-            if detected_hud_anchor is not None:
-                self._last_hud_anchor = detected_hud_anchor
+            if hud_anchor is not None:
+                self._last_hud_anchor = hud_anchor
                 self._last_vp = viewport
             innate, bar_abs = best_layout_by_hero.get(
                 best_hero.id, _pick_layout_for_hero(best_hero, target_slots=inferred_slots)

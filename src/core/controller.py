@@ -159,6 +159,11 @@ class HybridController(QObject):
         # Hearthstone brief occlusion anti-flicker counters (speech bubbles / Discover / combat animations)
         self._hs_empty_streak: int = 0
         self._hs_slot_miss_counts: dict[str, int] = {}
+        # Universal slot-rect anti-jitter position lock across all 7 games (0px bounce once locked!)
+        self._locked_slot_rects: dict[tuple[str, str], Rect] = {}
+        self._locked_rect_vp: Optional[Rect] = None
+        self._locked_rect_game: str = ""
+        self._locked_rect_ab_cnt: int = -1
 
         self.mouse.cursor_moved.connect(self._on_cursor_moved)
         self.mouse.cursor_dwelled.connect(self._on_cursor_dwelled)
@@ -1334,6 +1339,7 @@ class HybridController(QObject):
                 if is_autochess:
                     with self._snapshot_lock:
                         stable_snap = self._stabilize_autochess_snapshot(self._snapshot, snap)
+                        self._freeze_stable_slot_rects(stable_snap)
                         self._snapshot = stable_snap
                     self.anchor_updated.emit(stable_snap)
                     return
@@ -1341,6 +1347,7 @@ class HybridController(QObject):
                 if is_dbd:
                     with self._snapshot_lock:
                         stable_dbd = self._stabilize_dbd_snapshot(self._snapshot, snap)
+                        self._freeze_stable_slot_rects(stable_dbd)
                         self._snapshot = stable_dbd
                     self.anchor_updated.emit(stable_dbd)
                     return
@@ -1348,6 +1355,7 @@ class HybridController(QObject):
                 if is_hearthstone:
                     with self._snapshot_lock:
                         stable_hs = self._stabilize_hearthstone_snapshot(self._snapshot, snap)
+                        self._freeze_stable_slot_rects(stable_hs)
                         self._snapshot = stable_hs
                     self.anchor_updated.emit(stable_hs)
                     return
@@ -1549,6 +1557,7 @@ class HybridController(QObject):
                                 self._pending_hero_streak = 0
                                 snap.source = _strip_debounce_tag(snap.source)
 
+                    self._freeze_stable_slot_rects(snap)
                     self._snapshot = snap
                     # Update per-hero item slot temporal memory from bright non-CD item scans
                     # (skip in LoL Pro Esports Mode where item_slots hold all 10 players' scoreboard items!)
@@ -1569,6 +1578,97 @@ class HybridController(QObject):
                     self._reanchor_signal.emit()
 
         threading.Thread(target=worker, daemon=True, name="AnchorWorker").start()
+
+    def _freeze_stable_slot_rects(self, snap: AnchorSnapshot) -> None:
+        """Lock recognized slot coordinates strictly in place (0px micro-jitter!) on the same viewport.
+
+        Once a slot's position is locked on the current game & viewport, tiny ±1..8px measurement wobble
+        from HP/MP bar animation or stream compression is ignored completely. Genuine layout changes
+        (fullscreen/window resize, game switch, DOTA 2 4<->5<->6 skill layout switch, or >tol movement)
+        immediately unlock and re-snap to the new position!
+        """
+        gid = self.adapter.game_id
+        vp = snap.viewport
+        if vp is None or (not snap.ability_slots and not snap.item_slots and not snap.topbar_slots):
+            return
+
+        if (
+            gid != self._locked_rect_game
+            or self._locked_rect_vp is None
+            or not _rects_nearly_same(self._locked_rect_vp, vp, tol=10)
+        ):
+            self._locked_slot_rects.clear()
+            self._locked_rect_vp = vp
+            self._locked_rect_game = gid
+            self._locked_rect_ab_cnt = -1
+
+        # In DOTA 2, switching between 4-skill, 5-skill, and 6-skill heroes shifts Q/W/E/R horizontally
+        # (while inventory items & topbar portraits stay fixed!) -> unlock only ability keys on count change.
+        if gid == "dota2":
+            ab_cnt = len(snap.ability_slots)
+            if self._locked_rect_ab_cnt >= 0 and ab_cnt != self._locked_rect_ab_cnt:
+                for k in list(self._locked_slot_rects.keys()):
+                    if k[0] in ("ability", "talent", "aghanims"):
+                        del self._locked_slot_rects[k]
+            self._locked_rect_ab_cnt = ab_cnt
+
+        tol = 9 if gid in ("dota2", "lol", "valorant", "dbd") else 6
+
+        def _snap_list(slots: list[AnchoredSlot]) -> list[AnchoredSlot]:
+            out: list[AnchoredSlot] = []
+            for s in slots:
+                key = (s.kind, s.label)
+                lk = self._locked_slot_rects.get(key)
+                r = s.rect
+                if (
+                    lk is not None
+                    and abs(r.x - lk.x) <= tol
+                    and abs(r.y - lk.y) <= tol
+                    and abs(r.w - lk.w) <= tol
+                    and abs(r.h - lk.h) <= tol
+                ):
+                    if r != lk:
+                        out.append(
+                            AnchoredSlot(
+                                kind=s.kind,
+                                rect=lk,
+                                label=s.label,
+                                confidence=s.confidence,
+                                ability=s.ability,
+                                item=s.item,
+                                hero=s.hero,
+                                trait=s.trait,
+                                augment=s.augment,
+                            )
+                        )
+                    else:
+                        out.append(s)
+                else:
+                    self._locked_slot_rects[key] = r
+                    out.append(s)
+            return out
+
+        snap.ability_slots = _snap_list(snap.ability_slots)
+        snap.item_slots = _snap_list(snap.item_slots)
+        snap.topbar_slots = _snap_list(snap.topbar_slots)
+
+        if snap.inventory_slot_rects:
+            frozen_inv: list[tuple[str, Rect]] = []
+            for lbl, r in snap.inventory_slot_rects:
+                key = ("item", lbl)
+                lk = self._locked_slot_rects.get(key)
+                if (
+                    lk is not None
+                    and abs(r.x - lk.x) <= tol
+                    and abs(r.y - lk.y) <= tol
+                    and abs(r.w - lk.w) <= tol
+                    and abs(r.h - lk.h) <= tol
+                ):
+                    frozen_inv.append((lbl, lk))
+                else:
+                    self._locked_slot_rects[key] = r
+                    frozen_inv.append((lbl, r))
+            snap.inventory_slot_rects = frozen_inv
 
     def _stabilize_autochess_snapshot(self, prev: AnchorSnapshot, snap: AnchorSnapshot) -> AnchorSnapshot:
         """Ultra-fast real-time stabilizer for TFT / JCC (350ms refresh, instant board switching!).

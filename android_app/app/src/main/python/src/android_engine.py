@@ -590,9 +590,50 @@ class MobileEngine:
         self._miss_streak = 0
         self._game_active = True
 
+        # Universal anti-jitter slot-rect position lock on the same viewport (0px bounce on phone too!)
+        if not hasattr(self, "_locked_slot_rects"):
+            self._locked_slot_rects: dict[tuple[str, str], Rect] = {}
+            self._locked_rect_key: tuple[str, int, int, int, int] = ("", 0, 0, 0, 0)
+            self._locked_rect_ab_cnt: int = -1
+        cur_vp_key = (gid, int(round(ox_phys)), int(round(oy_phys)), int(round(cv_vp.w * sx)), int(round(cv_vp.h * sy)))
+        if (
+            cur_vp_key[0] != self._locked_rect_key[0]
+            or abs(cur_vp_key[1] - self._locked_rect_key[1]) > 12
+            or abs(cur_vp_key[2] - self._locked_rect_key[2]) > 12
+            or abs(cur_vp_key[3] - self._locked_rect_key[3]) > 12
+            or abs(cur_vp_key[4] - self._locked_rect_key[4]) > 12
+        ):
+            self._locked_slot_rects.clear()
+            self._locked_rect_key = cur_vp_key
+            self._locked_rect_ab_cnt = -1
+        if gid == "dota2":
+            ab_cnt = len(snap.ability_slots)
+            if self._locked_rect_ab_cnt >= 0 and ab_cnt != self._locked_rect_ab_cnt:
+                for k in list(self._locked_slot_rects.keys()):
+                    if k[0] in ("ability", "talent", "aghanims"):
+                        del self._locked_slot_rects[k]
+            self._locked_rect_ab_cnt = ab_cnt
+        _tol = 9 if gid in ("dota2", "lol", "valorant", "dbd") else 6
         all_raw_slots = list(snap.ability_slots) + list(snap.item_slots) + list(snap.topbar_slots)
         serialized: list[dict[str, Any]] = []
         for idx, sl in enumerate(all_raw_slots):
+            k_sl = (sl.kind, sl.label)
+            lk_r = self._locked_slot_rects.get(k_sl)
+            r_cur = sl.rect
+            if (
+                lk_r is not None
+                and abs(r_cur.x - lk_r.x) <= _tol
+                and abs(r_cur.y - lk_r.y) <= _tol
+                and abs(r_cur.w - lk_r.w) <= _tol
+                and abs(r_cur.h - lk_r.h) <= _tol
+            ):
+                if r_cur != lk_r:
+                    sl = AnchoredSlot(
+                        kind=sl.kind, rect=lk_r, label=sl.label, confidence=sl.confidence,
+                        ability=sl.ability, item=sl.item, hero=sl.hero, trait=sl.trait, augment=sl.augment,
+                    )
+            else:
+                self._locked_slot_rects[k_sl] = r_cur
             item = self._serialize_slot(sl, gid, sx, sy, ox_phys, oy_phys, screen_w, screen_h, idx)
             if item is not None:
                 serialized.append(item)
